@@ -1,7 +1,9 @@
 # Working with TP-Link 商云
 
-This unofficial client uses the Chinese SMBCloud web console. From a checkout,
-run `uv sync --locked` and try `uv run tplink-smbcloud demo` offline.
+This unofficial client uses the Chinese SMBCloud web console. Install with
+`python -m pip install tplink-smbcloud` and try `tplink-smbcloud demo` offline.
+From a checkout, run `uv sync --locked` and use the commands below.
+With a pip install, omit the `uv run` prefix.
 Live calls read `TPLINK_USERNAME` and `TPLINK_PASSWORD` from the environment.
 `TPLINK_ACCOUNT_TYPE` is optional (`0` for main, `1` for subaccount).
 Keep credentials, captures, real IDs and inventory out of logs, fixtures and commits.

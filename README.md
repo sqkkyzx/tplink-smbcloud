@@ -1,20 +1,21 @@
 # tplink-smbcloud
 
 [![CI](https://github.com/sqkkyzx/tplink-smbcloud/actions/workflows/ci.yml/badge.svg)](https://github.com/sqkkyzx/tplink-smbcloud/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![PyPI](https://img.shields.io/pypi/v/tplink-smbcloud)](https://pypi.org/project/tplink-smbcloud/)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/sqkkyzx/tplink-smbcloud/blob/main/LICENSE)
 
 用 Python 查询 TP-Link 商云设备在线状态、读取交换机端口功耗、对指定端口执行 PoE 重新上电。提供同步 `httpx` SDK 和输出 JSON 的命令行工具。
 
-Unofficial Python client for TP-Link 商云 in mainland China. **Agents start with [AGENTS.md](AGENTS.md)** for command selection, output, exit codes and safe write handling.
+Unofficial Python client for TP-Link 商云 in mainland China. **Agents start with [AGENTS.md](https://github.com/sqkkyzx/tplink-smbcloud/blob/main/AGENTS.md)** for command selection, output, exit codes and safe write handling.
 
 适用于[国内商云控制台](https://smbcloud.tp-link.com.cn/login.html)的账号密码登录，无需开放平台密钥。使用非公开网页接口，可能随网站、机型或固件改变。当前范围不含 Omada、Kasa、Tapo 和路由器 PoE。
 
 ## 安装和离线试用
 
-使用 Python 3.10+。以下命令从 GitHub 固定版本安装，需要 Git。
+使用 Python 3.10+，从 [PyPI](https://pypi.org/project/tplink-smbcloud/) 安装。
 
 ```sh
-python -m pip install "tplink-smbcloud @ git+https://github.com/sqkkyzx/tplink-smbcloud.git@v0.1.0"
+python -m pip install tplink-smbcloud
 tplink-smbcloud demo
 tplink-smbcloud repower --project-id demo-project --device-id demo-switch --port 3
 ```
@@ -94,9 +95,9 @@ tplink-smbcloud repower --project-id "$PROJECT_ID" --device-id "$DEVICE_ID" --po
 
 ## 其他文档
 
-- [API、JSON 格式、错误和兼容范围](docs/api.md)
-- [Agent 操作指南](AGENTS.md)
-- [Apache-2.0 许可证](LICENSE)
+- [API、JSON 格式、错误和兼容范围](https://github.com/sqkkyzx/tplink-smbcloud/blob/main/docs/api.md)
+- [Agent 操作指南](https://github.com/sqkkyzx/tplink-smbcloud/blob/main/AGENTS.md)
+- [Apache-2.0 许可证](https://github.com/sqkkyzx/tplink-smbcloud/blob/main/LICENSE)
 
 开发环境使用 `uv sync --locked`。运行 `uv run pytest`、`uv run ruff check .`、`uv run ruff format --check .` 和 `uv run mypy`。测试使用合成数据和模拟 HTTP，不需要真实账号或交换机。
 
