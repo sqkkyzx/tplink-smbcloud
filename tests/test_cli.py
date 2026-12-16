@@ -8,9 +8,10 @@ import runpy
 from typing import Any, Literal
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 
-from tplink_smbcloud import PoeRecoveryResult, RepowerResult, SMBCloud, cli
+from tplink_smbcloud import PoeRecoveryReason, PoeRecoveryResult, RepowerResult, SMBCloud, cli
 from tplink_smbcloud.discovery import Device, Enterprise, Project
 from tplink_smbcloud.errors import (
     AuthenticationError,
@@ -122,7 +123,7 @@ def test_recovery_result(
     state: str,
     watts: float | None,
     verified: bool,
-    reason: str | None,
+    reason: PoeRecoveryReason | None,
     options: list[str],
     minimum: float,
     capsys: pytest.CaptureFixture[str],
@@ -148,6 +149,60 @@ def test_recovery_result(
     switch.recover_poe.assert_called_once_with(3, min_power_w=minimum)
     switch.repower.assert_not_called()
     switch.set_poe.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("poe_bits", "raw_power", "state", "watts", "reason"),
+    [
+        (0, "-1", "unsupported", None, "unsupported"),
+        (1, "-1", "unknown", None, "unknown"),
+        (1, "0", "unknown", 0.0, "unknown"),
+        (1, "35", "unknown", 3.5, "unknown"),
+        (2, "-1", "off", None, "missing_power"),
+        (3, "9", "on", 0.9, "below_threshold"),
+    ],
+)
+def test_skipped_recovery_exits_zero_after_one_port_read(
+    poe_bits: int,
+    raw_power: str,
+    state: str,
+    watts: float | None,
+    reason: PoeRecoveryReason,
+    capsys: pytest.CaptureFixture[str],
+    factory: MagicMock,
+) -> None:
+    # Exercise the real SDK decision and CLI serialization without a physical switch.
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path == "/tums/account/v1/login":
+            return httpx.Response(
+                200, json={"error_code": 0}, headers={"Set-Cookie": "SESSIONID=test; Path=/"}
+            )
+        assert json.loads(request.content)["param"] == {
+            "method": "get",
+            "port": {"table": "pl", "para": {"start": 2, "end": 3}},
+        }
+        word = (1 << 18) | (poe_bits << 14)
+        row = {"pl_3": f"3;1;0;154;{raw_power};0;0;{word}"}
+        device = {"error_code": 0, "port": {"count": {"pl": 8}, "pl": [row]}}
+        return httpx.Response(200, json={"error_code": 0, "result": {"responseData": device}})
+
+    factory.return_value = SMBCloud("u", "p", transport=httpx.MockTransport(handler))
+    assert success(capsys, [*RECOVER, "--execute"]) == {
+        "project_id": "P1",
+        "device_id": "D1",
+        "port_id": 3,
+        "poe_state": state,
+        "power_w": watts,
+        "action": "skipped",
+        "accepted": False,
+        "verified": False,
+        "reason": reason,
+        "execute": True,
+    }
+    assert calls == ["/tums/account/v1/login", "/tums/devConfig/v1/passthroughWithTimeout"]
 
 
 @pytest.mark.parametrize("command", [REPOWER, RECOVER])
@@ -182,15 +237,28 @@ def test_bad_power_threshold_is_rejected_locally(
     factory.assert_not_called()
 
 
-def test_uncertain_recovery_has_no_fallback(
-    capsys: pytest.CaptureFixture[str], cloud: MagicMock
+@pytest.mark.parametrize(
+    ("error", "exit_code"),
+    [
+        (AuthenticationError("Login rejected"), 3),
+        (DeviceError("Port unavailable"), 4),
+        (CloudError("Rejected by cloud"), 4),
+        (ProtocolError("Mismatched port ID"), 4),
+        (RequestError("Cannot read port"), 4),
+        (WriteOutcomeUnknown("Check the port"), 5),
+    ],
+)
+def test_recovery_error_never_becomes_a_skip_or_fallback(
+    error: Exception, exit_code: int, capsys: pytest.CaptureFixture[str], cloud: MagicMock
 ) -> None:
     switch = cloud.switch.return_value
-    switch.recover_poe.side_effect = WriteOutcomeUnknown("Check the port")
-    assert cli.main([*RECOVER, "--execute"]) == 5
+    switch.recover_poe.side_effect = error
+    assert cli.main([*RECOVER, "--execute"]) == exit_code
     output = capsys.readouterr()
     assert output.out == ""
-    assert json.loads(output.err)["error"]["type"] == "WriteOutcomeUnknown"
+    response = json.loads(output.err)
+    assert response["ok"] is False and "data" not in response
+    assert response["error"]["type"] == type(error).__name__
     switch.recover_poe.assert_called_once_with(3, min_power_w=1.0)
     switch.repower.assert_not_called()
     switch.set_poe.assert_not_called()

@@ -390,7 +390,11 @@ class Switch:
         return RepowerResult(self.project_id, self.device_id, plan.ports, accepted=True)
 
     def recover_poe(self, port_id: int, *, min_power_w: float = 1.0) -> PoeRecoveryResult:
-        """Enable disabled PoE or cycle a measured load, with at most one write."""
+        """Enable disabled PoE or cycle a measured load, with at most one write.
+
+        Inspect reason on skipped results, including unsupported and unknown PoE.
+        Protocol, preflight and write failures still raise SMBCloudError subclasses.
+        """
         minimum = validate_min_power_w(min_power_w)
         with self._session.serialized():
             return _apply.recover_poe(self, port_id, minimum)

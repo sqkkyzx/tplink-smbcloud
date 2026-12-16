@@ -158,7 +158,8 @@ def _add_poe(commands: _Commands) -> None:
     )
     recover.description = (
         "Enable disabled PoE or cycle enabled PoE at or above the power threshold. "
-        "Skip the port when its power reading is missing."
+        "A skipped port exits 0 with action=skipped and a reason of unsupported, "
+        "unknown, missing_power or below_threshold. Check data.action before reporting a change."
     )
     repower.add_argument(
         "--port",

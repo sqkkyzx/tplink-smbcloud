@@ -115,7 +115,9 @@ with SMBCloud.from_env() as cloud:
 - 汇总只计算端口已测得的输出功率。若 `complete=False`，先检查缺读数或状态未知的端口。`power_limit_w` 沿用旧字段名，表示功率告警阈值，推荐改读 `power_alert_w`。
 - 还可查询项目概览、根区域、设备能力、固件更新提示、LAG、DHCP Snooping、环路检测和管理 IPv4 接口。项目级 PoE 看板的四个接口依据网页实现和模拟数据开发，暂未用真实看板响应验证。
 
-## 0.4.1 单口 PoE 恢复
+## 单口 PoE 恢复
+
+**从 0.4.1 升级到 0.5.0** 时，请检查原来依赖 `DeviceError` 或非零退出码的告警逻辑。`recover_poe()` 现在将端口不支持 PoE 和状态未知分别返回为 `skipped`，CLI 退出码由 4 改为 0。先看 `action`，再用 `reason` 区分这两种情况。遇到 `unknown` 仍应检查设备状态。详见[升级说明](https://github.com/sqkkyzx/tplink-smbcloud/blob/main/docs/releases.md#050)。
 
 需要根据功耗自动决定动作时，直接用 `recover_poe()`。它在同一次调用中读取目标端口、判断并预检，最多写一次。**仅在允许开启 PoE 和中断下游供电两种操作时使用。**
 
@@ -137,12 +139,14 @@ with SMBCloud.from_env() as cloud:
 
 | 写前读数 | `action` | 正常请求数 |
 | --- | --- | --- |
+| 端口明确不支持 PoE | `skipped`，原因 `unsupported` | 1 |
+| PoE 状态未知，含功耗有读数的情况 | `skipped`，原因 `unknown` | 1 |
 | PoE 开启，功耗达到阈值（默认 1 W） | `repower`，重新上电 | 3 |
 | PoE 关闭，功耗有效（含 0 W） | `enable`，仅开启并回读配置 | 4 |
 | PoE 开启，功耗低于阈值 | `skipped`，原因 `below_threshold` | 1 |
-| PoE 状态已知，功耗缺失 | `skipped`，原因 `missing_power` | 1 |
+| PoE 开启或关闭，功耗缺失 | `skipped`，原因 `missing_power` | 1 |
 
-次数不含登录、读重试或下游恢复检查。单独查 `get_poe_status(12)` 用 1 次请求，无需在恢复前重复查询。每次需要写入时，另读面板核对上联口和聚合状态，已计入表中。PoE 状态未知或不支持时会报错。请按 `action` 判断是否执行，`verified=True` 只确认开启配置回读成功。下游是否可用还需单独检测。
+次数不含登录、读重试或下游恢复检查。单独查 `get_poe_status(12)` 用 1 次请求，无需在恢复前重复查询。每次需要写入时，另读面板核对上联口和聚合状态，已计入表中。端口响应格式错误、预检被拒绝或写入失败仍抛出异常。`verified=True` 只确认开启配置回读成功。下游是否可用还需单独检测。
 
 ## 配置变更
 

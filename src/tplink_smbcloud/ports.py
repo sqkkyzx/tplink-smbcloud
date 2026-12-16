@@ -94,13 +94,19 @@ def _mbps(value: str) -> float | None:
         raise ProtocolError("Invalid switch port rate") from None
 
 
-def _decode_row(key: str, row: str) -> Port:
+def _slot_id(key: str) -> int:
+    port_id = _number(key.removeprefix("pl_"), "port ID")
+    if port_id == 0 or key != f"pl_{port_id}":
+        raise ProtocolError("Malformed switch port key")
+    return port_id
+
+
+def _decode_row(port_id: int, row: str) -> Port:
     # Older tables end after the status word. New firmware appends capability fields.
     fields = row.split(";")
     if len(fields) < 8:
         raise ProtocolError("Truncated switch port entry")
-    port_id = _number(fields[0], "port ID")
-    if port_id == 0 or key != f"pl_{port_id}":
+    if _number(fields[0], "port ID") != port_id:
         raise ProtocolError("Switch port key and physical port ID do not match")
     status = _number(fields[7], "status")
     if status >= 1 << 19:
@@ -108,7 +114,8 @@ def _decode_row(key: str, row: str) -> Port:
     # The pl word is 19 bits. The pv overview uses a different layout.
     poe_state = _POE_STATES[(status >> 14) & 3]
     supports_poe = poe_state != "unsupported"
-    alert = _watts(fields[3]) if supports_poe else None
+    # Validate both required fields even when an unsupported port reports placeholders.
+    alert, power = _watts(fields[3]), _watts(fields[4])
     speed = _SPEEDS.get((status >> 8) & 7)
     media = "SFP" if status & 2 else "RJ45"
     permanent = fast = detection = max_alert = None
@@ -130,8 +137,8 @@ def _decode_row(key: str, row: str) -> Port:
         enabled=bool(status & (1 << 18)),
         link=_LINK_STATES[(status >> 16) & 3],
         poe_state=poe_state,
-        power_w=_watts(fields[4]) if supports_poe else None,
-        power_limit_w=alert,
+        power_w=power if supports_poe else None,
+        power_limit_w=alert if supports_poe else None,
         speed=speed,
         pvid=None if fields[1] in ("", "-1") else _number(fields[1], "PVID"),
         lag_id=None if fields[2] in ("", "-1") else _number(fields[2], "LAG"),
@@ -146,7 +153,7 @@ def _decode_row(key: str, row: str) -> Port:
         permanent_poe=permanent,
         fast_poe=fast,
         terminal_detection=detection,
-        power_alert_w=alert,
+        power_alert_w=alert if supports_poe else None,
         power_alert_max_w=max_alert,
         port_type=fields[11] if len(fields) == 12 and fields[11] not in ("", "-1") else None,
     )
@@ -162,7 +169,7 @@ def parse_port_table(device: Mapping[str, object]) -> tuple[int, list[Port]]:
     if not isinstance(rows, list):
         raise ProtocolError("Expected a switch port list")
 
-    seen: set[str] = set()
+    seen: set[int] = set()
     found: dict[int, Port] = {}
     for row in rows:
         if not isinstance(row, dict) or not row:
@@ -170,14 +177,14 @@ def parse_port_table(device: Mapping[str, object]) -> tuple[int, list[Port]]:
         for key, value in row.items():
             if not isinstance(key, str) or not isinstance(value, str):
                 raise ProtocolError("Malformed switch port data")
-            if key in seen:
+            port_id = _slot_id(key)
+            if port_id in seen:
                 raise ProtocolError("Duplicate port ID on one page")
-            seen.add(key)
+            seen.add(port_id)
             if value == "":
                 # The controller can return a slot for every port on each page.
                 continue
-            parsed = _decode_row(key, value)
-            found[parsed.port_id] = parsed
+            found[port_id] = _decode_row(port_id, value)
     if len(found) > total:
         raise ProtocolError("Switch returned more ports than its reported count")
     return total, [found[key] for key in sorted(found)]

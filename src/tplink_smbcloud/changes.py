@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, TypeAlias
 
 from ._metadata import validate_comment, validate_name
 from ._validation import require_id
@@ -152,6 +152,9 @@ class ChangeResult:
     verified: bool = True
 
 
+PoeRecoveryReason: TypeAlias = Literal["unsupported", "unknown", "missing_power", "below_threshold"]
+
+
 @dataclass(frozen=True, slots=True)
 class PoeRecoveryResult:
     """Preflight readings and outcome. Verification covers the setting only."""
@@ -164,4 +167,4 @@ class PoeRecoveryResult:
     action: Literal["repower", "enable", "skipped"]
     accepted: bool
     verified: bool
-    reason: str | None = None
+    reason: PoeRecoveryReason | None = None

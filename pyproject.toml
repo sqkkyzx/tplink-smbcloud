@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tplink-smbcloud"
-version = "0.4.1"
+version = "0.5.0"
 description = "Unofficial Python SDK and JSON CLI for TP-Link 商云 inventory, switch monitoring, port configuration and PoE"
 readme = "README.md"
 license = "Apache-2.0"

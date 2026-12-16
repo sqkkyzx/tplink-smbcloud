@@ -1,12 +1,13 @@
 """Python SDK for the domestic TP-Link SMBCloud web console."""
 
-from .changes import ChangePlan, ChangeResult, PoeRecoveryResult, plan_change
+from .changes import ChangePlan, ChangeResult, PoeRecoveryReason, PoeRecoveryResult, plan_change
 from .client import RepowerPlan, RepowerResult, SMBCloud, Switch, plan_repower
 from .discovery import Device, Enterprise, Project
 from .errors import (
     AuthenticationError,
     CloudError,
     DeviceError,
+    PoeRecoveryContext,
     ProtocolError,
     RequestError,
     SMBCloudError,
@@ -38,6 +39,8 @@ __all__ = [
     "LAGCapacity",
     "LoopDetection",
     "NetworkInterface",
+    "PoeRecoveryContext",
+    "PoeRecoveryReason",
     "PoeRecoveryResult",
     "PoeSummary",
     "Port",

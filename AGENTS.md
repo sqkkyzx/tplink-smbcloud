@@ -108,10 +108,20 @@ Read `action` even after exit 0. The default threshold is 1 W for recovery.
 An enabled port at or above threshold returns `repower` after acknowledgement.
 A disabled port with a reading, including 0 W, returns `enable` after a
 verified configuration readback. Neither confirms downstream availability.
-A missing reading or low load on an enabled port returns `skipped` with
-`reason=missing_power` or `below_threshold`. Missing power also skips enable.
-Unknown or unsupported PoE raises an error. Do not fall back to a second
-action. The minimal PoE setting write has only been exercised offline.
+Starting with 0.5.0, inspect `reason` on every `skipped` result. The first
+two cases formerly raised `DeviceError` (CLI exit 4). All four exit 0 with
+`accepted=false` and `verified=false`, after one port read and no write.
+
+| `reason` | Interpretation |
+| --- | --- |
+| `unsupported` | The port has no PoE capability. Stop normally. |
+| `unknown` | The device reported an indeterminate PoE state. Flag for review even with a power reading. |
+| `missing_power` | PoE is on or off but power is unavailable. Never substitute zero. |
+| `below_threshold` | PoE is on and measured consumption is below the threshold. |
+
+These changes apply only to recovery. Explicit writes still reject unsupported
+or unknown PoE. Do not retry, switch actions or assume recovery from exit 0.
+The minimal PoE setting write has only been exercised offline.
 
 ## Repower interrupts downstream power
 
@@ -141,6 +151,9 @@ Success exits 0 with one JSON object on stdout (`ok`, `command`, `data`).
 Errors emit JSON on stderr with `ok=false` and `error.{type,message,code}`.
 Exit 2 means invalid input or configuration, 3 authentication, 4 cloud,
 device, protocol or network failure, and 5 `WriteOutcomeUnknown`.
+For recovery write and readback errors, Python exposes the attempted action,
+port number, PoE state and power before the write in `exc.context`. This field
+is optional. Its presence cannot establish that the device applied the change.
 Never automatically retry a write. For exit 5, read back the state and
 report the uncertainty. On `VerificationRequired`, stop for interactive
 verification in the web console. `--help` and `--version` emit plain text.

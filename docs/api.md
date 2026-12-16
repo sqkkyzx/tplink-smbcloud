@@ -143,16 +143,26 @@ print(plan.to_dict())
 
 `recover-poe --project-id P --device-id D --port N [--min-power-w W]` 默认离线预览。仅当已授权两种动作时使用 `--execute` 或直接调用 `switch.recover_poe(N, min_power_w=1.0)`。阈值须为非负且有限的数字，两种接口均接受 0。只允许断电重启时用 `repower`，只允许开启时用 `set-poe --state on`。
 
-返回 `PoeRecoveryResult`，含目标标识 `project_id`、`device_id`、`port_id`，写前读数 `poe_state` 和 `power_w`，以及以下字段。CLI 还返回 `execute=true`。跳过也以退出码 0 结束，自动化应检查 `action`。
+返回 `PoeRecoveryResult`，含目标标识 `project_id`、`device_id`、`port_id`，写前读数 `poe_state` 和 `power_w`，以及以下字段。CLI 还返回 `execute=true`。跳过也以退出码 0 结束，自动化应检查 `action`。从包顶层导入 `PoeRecoveryReason` 可对四种跳过原因做静态类型检查。`reason` 在执行成功时为 `None`，在 JSON 中为 `null`。
 
 | 判断 | `action` | `accepted` | `verified` | `reason` | 透传顺序 |
 | --- | --- | --- | --- | --- | --- |
+| 明确不支持 PoE | `skipped` | false | false | `unsupported` | `pl` |
+| 已解析为未知状态，功耗可有可无 | `skipped` | false | false | `unknown` | `pl` |
 | 开启且达到阈值 | `repower` | true | false | null | `pl → pv → do` |
 | 关闭且读数有效，包括 0 W | `enable` | true | true | null | `pl → pv → set → pl` |
 | 开启且低于阈值 | `skipped` | false | false | `below_threshold` | `pl` |
 | 已知开启或关闭，功耗缺失 | `skipped` | false | false | `missing_power` | `pl` |
 
-状态不支持或未知会抛出 `DeviceError`。独立调用总会重新取数，不复用上次查询的读数。同一次恢复只查一次写前功耗。面板提供上联标记，不能由基础表推断。上述顺序不含登录、读取重试、状态查询或事后检查。`enable` 只验证配置读回，不再发重新上电命令。`repower` 仅有回执。两种结果都需要调用方独立确认下游恢复。写入结果未知时不重发、不切换动作。
+**0.5.0 兼容性变化**。0.4.1 在前两种状态下抛出 `DeviceError`，CLI 退出码为 4。现在优先按 `poe_state` 分类，随后才检查功耗。即使读不到功耗，`unsupported` 仍表示端口不支持 PoE。`unknown` 会保留可用的功耗值，调用方可单独记录并按需告警。示例输出如下。
+
+```json
+{"ok":true,"command":"recover-poe","data":{"project_id":"demo","device_id":"sw1","port_id":12,"poe_state":"unknown","power_w":5.0,"action":"skipped","accepted":false,"verified":false,"reason":"unknown","execute":true}}
+```
+
+`unknown` 只适用于成功解码的未知状态。端口缺失、ID 不符、重复行、协议错误、网络异常、上联或聚合保护、设备拒绝等仍抛出原异常。直接调用 `set_poe()` 和 `repower()` 对不支持或未知的端口仍抛出 `DeviceError`。[升级说明](releases.md#050)列出了调用方需要调整的判断。
+
+独立调用总会重新取数，不复用上次查询的读数。同一次恢复只查一次写前功耗。面板提供上联标记，不能由基础表推断。上述顺序不含登录、读取重试、状态查询或事后检查。`enable` 只验证配置读回，不再发重新上电命令。`repower` 仅有回执。两种结果都需要调用方独立确认下游恢复。写入结果未知时不重发、不切换动作。
 
 ## JSON 契约
 
@@ -180,6 +190,8 @@ print(plan.to_dict())
 | 4 | `RequestError`、`ProtocolError` | 检查连接或接口格式。响应异常不能推断设备离线 |
 | 5 | `WriteOutcomeUnknown` | **禁止自动重发**。记录本次结果未知，读回端口并核对下游设备 |
 
+**单口恢复异常上下文**。Python 的 `recover_poe()` 在写入或写后回读发生异常时，会在原异常的 `exc.context` 附上 `PoeRecoveryContext` 字典。仅包含计划动作和写前读数，例如 `{"action": "enable", "port_id": 12, "poe_state": "off", "power_w": 0.0}`。该字段不会触发额外查询，也不能证明写入成功。读端口失败、面板校验失败等写前异常的 `context` 为 `None`。CLI 错误 JSON 仍只含类型、消息和错误码。
+
 SDK 远程异常均继承 `SMBCloudError`，均有 `.code` 属性。处理 `WriteOutcomeUnknown` 时应先于基类捕获。调用方主动中止、进程崩溃或超时也可能丢失写回执，不能据此推断未执行。
 
 ## 协议与核验范围
@@ -195,6 +207,8 @@ SDK 远程异常均继承 `SMBCloudError`，均有 `.code` 属性。处理 `Writ
 清单中的 `deviceIndex` 和交换机透传的 `devId` 使用同一设备 ID。查询走 `port.pl` 表，重上电走 `port.port_poe_reload`。仅透传请求递归编码字符串值。商云外层和设备内层均须返回整数 0 才认定成功。缺少回执、错误码类型不符和重复 JSON 键均视作异常。
 
 部分配置查询用不带超时参数的 `/tums/devConfig/v1/passthrough`。端口备注取自 `getPortInfoList`，实时速率和面板状态分别来自 `port.ps` 和 `port.pv`，端口速率历史来自 `getDeviceInterfaceSpeedSequence`。遇到冲突的错误码、透传目标不一致时，预检会停止，写入后的异常回执会触发 `WriteOutcomeUnknown`。
+
+0.5.0 用模拟 HTTP 核对四种跳过原因、功耗优先级、写入前后异常和 CLI 退出码。新状态分支依据协议位生成测试数据，没有新增实机验证。
 
 0.4.1 用历史多口响应截取单口数据做离线回放，核对面板、重新上电请求体和回执。单口范围请求、功耗分支和异常路径通过模拟 HTTP 验证。历史记录中没有单字段 PoE 写入的实机回执，`set_poe()` 和 `recover_poe()` 的开启分支仍需在相应型号、固件上验证。
 
