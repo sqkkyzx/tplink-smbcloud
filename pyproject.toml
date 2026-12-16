@@ -1,0 +1,51 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tplink-smbcloud"
+version = "0.1.0"
+description = "Unofficial Python SDK and JSON CLI for TP-Link 商云 device status and switch PoE"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = ["httpx>=0.27,<0.29"]
+keywords = ["tplink", "smbcloud", "poe", "switch", "httpx"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Programming Language :: Python :: 3",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Repository = "https://github.com/sqkkyzx/tplink-smbcloud"
+Issues = "https://github.com/sqkkyzx/tplink-smbcloud/issues"
+
+[project.scripts]
+tplink-smbcloud = "tplink_smbcloud.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8.3,<10", "ruff>=0.11,<1", "mypy>=1.15,<2"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tplink_smbcloud"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/tests", "/README.md", "/AGENTS.md", "/LICENSE", "/docs", "/pyproject.toml", "/uv.lock"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+files = ["src/tplink_smbcloud"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"

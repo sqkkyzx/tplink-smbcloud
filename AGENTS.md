@@ -1,0 +1,66 @@
+# Working with TP-Link 商云
+
+This unofficial client uses the Chinese SMBCloud web console. From a checkout,
+run `uv sync --locked` and try `uv run tplink-smbcloud demo` offline.
+Live calls read `TPLINK_USERNAME` and `TPLINK_PASSWORD` from the environment.
+`TPLINK_ACCOUNT_TYPE` is optional (`0` for main, `1` for subaccount).
+Keep credentials, captures, real IDs and inventory out of logs, fixtures and commits.
+
+## Start with a read
+
+With a known device ID, skip discovery and run the first command alone.
+Otherwise use `projects` then `devices` to select the intended switch.
+Keep IDs as opaque strings, including long numeric IDs and leading zeros.
+
+```sh
+uv run tplink-smbcloud status --device-id "$DEVICE_ID"
+uv run tplink-smbcloud enterprises
+uv run tplink-smbcloud projects
+uv run tplink-smbcloud devices --project-id "$PROJECT_ID"
+uv run tplink-smbcloud ports --project-id "$PROJECT_ID" --device-id "$DEVICE_ID" --port 12
+```
+
+- `projects` and `devices` accept `--enterprise-id ID` to scope the lookup.
+- `status` reports cloud visibility. `online` is true for `device_status` 1,
+  false for 0 and null for unknown or transitional states.
+- `ports` returns one port with `--port N` or an array without it. Check
+  `poe_state` separately from `link`. A null `power_w` means no reading.
+
+## Repower interrupts downstream power
+
+```sh
+uv run tplink-smbcloud repower --project-id "$PROJECT_ID" --device-id "$DEVICE_ID" --port 12
+```
+
+This is an offline preview. Repeat `--port N` for additional physical ports.
+Verify the switch and ports with live reads. Append `--execute` only when the
+user has authorized interrupting power on those exact ports. After acceptance,
+read the ports again and verify downstream recovery separately.
+
+Python has the same reads. **`switch.repower(12)` performs a live write.**
+
+```python
+from tplink_smbcloud import SMBCloud
+
+with SMBCloud.from_env() as cloud:
+    online = cloud.device(device_id).online
+    switch = cloud.switch(project_id, device_id)
+    port = switch.get_poe_status(12)
+```
+
+## Parse CLI results
+
+Success exits 0 with one JSON object on stdout (`ok`, `command`, `data`).
+Errors emit JSON on stderr with `ok=false` and `error.{type,message,code}`.
+Exit 2 means invalid input or configuration, 3 authentication, 4 cloud,
+device, protocol or network failure, and 5 `WriteOutcomeUnknown`.
+Never automatically retry a write. For exit 5, read back the state and
+report the uncertainty. On `VerificationRequired`, stop for interactive
+verification in the web console. `--help` and `--version` emit plain text.
+
+## Development
+
+Use synthetic data and offline tests. Run `uv run pytest`, `uv run ruff check .`,
+`uv run ruff format --check .` and `uv run mypy`.
+Never open a PR, including a draft, unless the user explicitly requests one
+and then confirms the specific branch to submit. A push does not authorize a PR.
