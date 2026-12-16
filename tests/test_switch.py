@@ -106,6 +106,40 @@ def test_ambiguous_preflight_prevents_write() -> None:
     assert handler.offsets == [0]
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("code", -1),
+        ("code", False),
+        ("code", "0"),
+        ("inner_code", -1),
+        ("devId", "other"),
+        ("projectId", "other"),
+        ("deviceIndex", "other"),
+        ("devId", None),
+    ],
+)
+def test_conflicts_stop_preflight_and_cannot_confirm_a_write(field: str, value: object) -> None:
+    body = page(1, 1).json()
+    if field == "code":
+        body["code"] = value
+    elif field == "inner_code":
+        body["result"]["responseData"]["code"] = value
+    else:
+        body["result"][field] = value
+    ambiguous = httpx.Response(200, json=body)
+    before = Console(ambiguous)
+    with SMBCloud("u", "p", transport=httpx.MockTransport(before)) as cloud:
+        with pytest.raises(ProtocolError):
+            cloud.switch("p", "d").repower(1)
+    assert [p["method"] for p in before.calls] == ["get"]
+    after = Console(page(1, 1), httpx.Response(200, json=ambiguous.json()))
+    with SMBCloud("u", "p", transport=httpx.MockTransport(after)) as cloud:
+        with pytest.raises(WriteOutcomeUnknown):
+            cloud.switch("p", "d").repower(1)
+    assert [p["method"] for p in after.calls] == ["get", "do"]
+
+
 @pytest.mark.parametrize("nested", [True, False])
 def test_ambiguous_acknowledgement_never_confirms_a_write(nested: bool) -> None:
     duplicate = '{"error_code":-1,"error_code":0}'

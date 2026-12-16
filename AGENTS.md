@@ -11,7 +11,8 @@ Keep credentials, captures, real IDs and inventory out of logs, fixtures and com
 ## Start with a read
 
 With a known device ID, skip discovery and run the first command alone.
-Otherwise use `projects` then `devices` to select the intended switch.
+Otherwise use `find` or `projects` then `devices` to select the intended switch.
+Multiple matches require disambiguation. Never select the first match by default.
 Keep IDs as opaque strings, including long numeric IDs and leading zeros.
 
 ```sh
@@ -27,6 +28,32 @@ uv run tplink-smbcloud ports --project-id "$PROJECT_ID" --device-id "$DEVICE_ID"
   false for 0 and null for unknown or transitional states.
 - `ports` returns one port with `--port N` or an array without it. Check
   `poe_state` separately from `link`. A null `power_w` means no reading.
+
+## Choose a read in 0.3.0
+
+See [docs/api.md](docs/api.md) for the SDK mapping. All commands below are
+read-only. CLI flags are explicit. Use `tplink-smbcloud COMMAND --help`.
+
+| Task | Commands | Scope and options |
+| --- | --- | --- |
+| Inventory | `find` | Optional `--enterprise-id`, `--project-id`, `--name`, `--ip`, `--mac`, `--device-id`, `--offline` or `--online` |
+| Project, root regions, counts | `project`, `regions`, `overview` | `--project-id P`, optional `--enterprise-id E` on `overview` |
+| Messages | `unread-count`, `alarms` | `--enterprise-id E`, optional `--device-id D --unread --start 0 --limit 10` on `alarms` |
+| Device | `details`, `capabilities`, `check-update` | `--project-id P --device-id D` |
+| Ports | `ports`, `poe-summary`, `port-history` | `--project-id P --device-id D`. Optional `--detailed` or `--port N` on `ports`. History requires `--port N` |
+| Switching | `vlan-mode`, `vlans`, `lags`, `lag-capacity`, `dhcp-snooping`, `loop-detection`, `interfaces` | `--project-id P --device-id D`, optional `--vid N` on `vlans` |
+| Project PoE dashboard | `poe-switches`, `poe-count`, `poe-power-history`, `poe-count-history` | `--project-id P`, optional `--group-id G`. These four commands have mock coverage only |
+
+- `find` filters locally and reads all visible inventories unless scoped.
+  `--offline` excludes unknown states. Use `status` for a single known ID.
+- `alarms` returns one page and keeps messages unread. Advance `start` by the
+  actual list length. Stop at `total`, an empty page or repeated log IDs.
+- `ports --detailed` adds three reads. Rates are Mb/s live and KB/s in history.
+  History accepts `--mode hour`, `halfday`, `day` (default) or `week`.
+  `power_alert_w` and its old name `power_limit_w` are warning thresholds.
+  Check `poe-summary.complete` before quoting total measured watts.
+- Check `vlan-mode` before treating stored 802.1Q VLANs as active.
+  A port's configured device type cannot establish the identity of a load.
 
 ## Repower interrupts downstream power
 

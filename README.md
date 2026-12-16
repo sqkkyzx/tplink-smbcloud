@@ -4,7 +4,7 @@
 [![PyPI](https://img.shields.io/pypi/v/tplink-smbcloud)](https://pypi.org/project/tplink-smbcloud/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/sqkkyzx/tplink-smbcloud/blob/main/LICENSE)
 
-用 Python 查询 TP-Link 商云设备在线状态、读取交换机端口功耗、对指定端口执行 PoE 重新上电。提供同步 `httpx` SDK 和输出 JSON 的命令行工具。
+用 Python 管理 TP-Link 商云。可以跨项目查离线设备和告警，读取交换机端口功耗、速率、VLAN 和链路聚合配置，或对指定端口执行 PoE 重新上电。提供同步 `httpx` SDK 和 JSON 命令行工具。
 
 Unofficial Python client for TP-Link 商云 in mainland China. **Agents start with [AGENTS.md](https://github.com/sqkkyzx/tplink-smbcloud/blob/main/AGENTS.md)** for command selection, output, exit codes and safe write handling.
 
@@ -15,7 +15,7 @@ Unofficial Python client for TP-Link 商云 in mainland China. **Agents start wi
 使用 Python 3.10+，从 [PyPI](https://pypi.org/project/tplink-smbcloud/) 安装。
 
 ```sh
-python -m pip install tplink-smbcloud
+python -m pip install -U tplink-smbcloud
 tplink-smbcloud demo
 tplink-smbcloud repower --project-id demo-project --device-id demo-switch --port 3
 ```
@@ -78,6 +78,42 @@ print(plan_repower(project_id, device_id, [12, 13]))  # 离线预览
 ```
 
 `poe_state` 可为 `on`、`off`、`unsupported`、`unknown`。它表示供电配置，`link` 表示网络链路。功耗 `power_w` 以瓦为单位，`null` 表示缺少读数。即使 PoE 已开启，端口也可能没有负载。
+
+## 0.3.0 常用查询
+
+从 0.1.0 升级时可以继续使用原有调用。新命令均为只读，完整参数和返回字段见 [API 参考](https://github.com/sqkkyzx/tplink-smbcloud/blob/main/docs/api.md)。
+
+```sh
+tplink-smbcloud find --offline
+tplink-smbcloud find --project-id "$PROJECT_ID" --name "交换机"
+tplink-smbcloud alarms --enterprise-id "$ENTERPRISE_ID" --unread --limit 10
+tplink-smbcloud ports --project-id "$PROJECT_ID" --device-id "$DEVICE_ID" --port 12 --detailed
+tplink-smbcloud port-history --project-id "$PROJECT_ID" --device-id "$DEVICE_ID" --port 12 --mode day
+tplink-smbcloud poe-summary --project-id "$PROJECT_ID" --device-id "$DEVICE_ID"
+tplink-smbcloud vlans --project-id "$PROJECT_ID" --device-id "$DEVICE_ID" --vid 10
+```
+
+`find` 会遍历所选范围的设备清单，本地组合筛选名称、IP、MAC、设备 ID 和在线状态。无参数时查询所有可见项目。只关心单台设备在线状态时，用 `status` 更快。`alarms` 一次返回一页，不会标记已读。
+
+在一次登录里查交换机详情、端口和总功耗，可以复用同一批测量值。
+
+```python
+import os
+from tplink_smbcloud import SMBCloud, summarize_poe
+
+with SMBCloud.from_env() as cloud:
+    switch = cloud.switch(os.environ["PROJECT_ID"], os.environ["DEVICE_ID"])
+    print(switch.get_details()["model"])
+    ports = switch.get_ports(detailed=True)
+    for port in ports:
+        print(port.port_id, port.comment, port.power_w, port.up_mbps, port.down_mbps)
+    summary = summarize_poe(ports)
+    print(summary.total_power_w, summary.complete, summary.missing_ports)
+```
+
+- `detailed=True` 会额外查询面板、实时速率和备注。实时速率单位为 Mb/s，历史速率单位为 KB/s。机型不支持扩展查询时可用 `get_ports()`。
+- 汇总只计算端口已测得的输出功率。若 `complete=False`，先检查缺读数或状态未知的端口。`power_limit_w` 沿用旧字段名，表示功率告警阈值，推荐改读 `power_alert_w`。
+- 还可查询项目概览、根区域、设备能力、固件更新提示、LAG、DHCP Snooping、环路检测和管理 IPv4 接口。项目级 PoE 看板的四个接口依据网页实现和模拟数据开发，暂未用真实看板响应验证。
 
 ## 重新上电会中断下游设备供电
 

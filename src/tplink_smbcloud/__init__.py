@@ -13,14 +13,31 @@ from .errors import (
     WriteOutcomeUnknown,
 )
 from .ports import Port
+from .switch_config import (
+    LAG,
+    VLAN,
+    DHCPSnooping,
+    LAGCapacity,
+    LoopDetection,
+    NetworkInterface,
+    VLANMode,
+)
+from .telemetry import PoeSummary, PortHistory, SpeedPoint, summarize_poe
 
 __all__ = [
     "AuthenticationError",
     "CloudError",
+    "DHCPSnooping",
     "Device",
     "DeviceError",
     "Enterprise",
+    "LAG",
+    "LAGCapacity",
+    "LoopDetection",
+    "NetworkInterface",
+    "PoeSummary",
     "Port",
+    "PortHistory",
     "Project",
     "ProtocolError",
     "RepowerPlan",
@@ -28,8 +45,12 @@ __all__ = [
     "RequestError",
     "SMBCloud",
     "SMBCloudError",
+    "SpeedPoint",
     "Switch",
+    "VLAN",
+    "VLANMode",
     "VerificationRequired",
     "WriteOutcomeUnknown",
     "plan_repower",
+    "summarize_poe",
 ]

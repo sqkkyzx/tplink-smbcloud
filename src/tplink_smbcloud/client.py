@@ -11,14 +11,15 @@ from urllib.parse import quote, unquote
 
 import httpx
 
-from . import discovery
+from . import alarms, discovery, inventory, poe, switch_config, telemetry
 from ._session import WebSession
 from ._validation import parse_json, require_id
 from .discovery import Device, Enterprise, Project
 from .errors import DeviceError, ProtocolError, WriteOutcomeUnknown
 from .ports import Port, format_ports, normalize_ports, parse_port_table
 
-_PASSTHROUGH = "/tums/devConfig/v1/passthroughWithTimeout"
+_PASSTHROUGH = "/tums/devConfig/v1/passthrough"
+_TIMED = _PASSTHROUGH + "WithTimeout"
 
 
 @dataclass(frozen=True)
@@ -54,8 +55,11 @@ def _strings(obj: Any, transform: Callable[[str], str]) -> Any:
     return obj
 
 
-def _device_result(result: object) -> dict[str, Any]:
-    device = result.get("responseData") if isinstance(result, dict) else None
+def _device_result(result: object, project_id: str, device_id: str) -> dict[str, Any]:
+    if not isinstance(result, dict):
+        raise ProtocolError("Missing switch response")
+    inventory.validate_target(result, project_id, device_id)
+    device = result.get("responseData")
     try:
         if isinstance(device, str):
             device = parse_json(device)
@@ -65,6 +69,8 @@ def _device_result(result: object) -> dict[str, Any]:
     if not isinstance(device, dict) or type(device.get("error_code")) is not int:
         raise ProtocolError("Missing or invalid switch error code")
     code = device["error_code"]
+    if "code" in device and (type(device["code"]) is not int or device["code"] != code):
+        raise ProtocolError("Conflicting switch error codes")
     if code:
         message = {
             -57629: "PoE is disabled",
@@ -87,33 +93,53 @@ class Switch:
         require_id(self.project_id, "project_id")
         require_id(self.device_id, "device_id")
 
-    def _request(self, param: dict[str, Any]) -> dict[str, Any]:
+    def _read(self, param: dict[str, Any], *, timed: bool = True) -> dict[str, Any]:
+        if param.get("method") != "get":
+            raise ValueError("Expected a read-only switch request")
+        return self._request(param, timed=timed)
+
+    def _request(self, param: dict[str, Any], *, timed: bool = True) -> dict[str, Any]:
         # The web console applies encodeURIComponent to values, not keys.
-        body = {
+        body: dict[str, Any] = {
             "projectId": self.project_id,
             "devId": self.device_id,
             "param": param,
-            "timeout": 10_000,
         }
+        if timed:
+            body["timeout"] = 10_000
         encoded = _strings(body, lambda value: quote(value, safe="-_.!~*'()"))
         if param["method"] == "get":
-            return _device_result(self._session.read(_PASSTHROUGH, encoded))
-        result = self._session.write(_PASSTHROUGH, encoded)
+            result = self._session.read(_TIMED if timed else _PASSTHROUGH, encoded)
+            return _device_result(result, self.project_id, self.device_id)
+        if (
+            param.get("method") != "do"
+            or not timed
+            or "port_poe_reload" not in param.get("port", {})
+        ):
+            raise ValueError("Unsupported switch command")
+        result = self._session.write(_TIMED, encoded)
         try:
-            return _device_result(result)
+            return _device_result(result, self.project_id, self.device_id)
         except ProtocolError:
             raise WriteOutcomeUnknown(
                 "Missing switch acknowledgement. Check the device before any further action"
             ) from None
 
-    def get_ports(self) -> list[Port]:
-        """Read the full port table. Reject partial pages and duplicate port IDs."""
+    def get_ports(
+        self,
+        *,
+        detailed: bool = False,
+        overview: bool = False,
+        traffic: bool = False,
+        comments: bool = False,
+    ) -> list[Port]:
+        """Read all ports. Opt into individual supplemental sources or all with detailed=True."""
         total: int | None = None
         ports: dict[int, Port] = {}
         while total is None or len(ports) < total:
             start = len(ports)
             end = start + 10 if total is None else min(start + 10, total)
-            data = self._request(
+            data = self._read(
                 {
                     "method": "get",
                     "port": {"table": "pl", "para": {"start": start, "end": end}},
@@ -129,15 +155,106 @@ class Switch:
                 if port.port_id in ports:
                     raise ProtocolError("Repeated switch port across pages")
                 ports[port.port_id] = port
-        return [ports[i] for i in sorted(ports)]
+        ordered = [ports[i] for i in sorted(ports)]
+        if not ordered or not (detailed or overview or traffic or comments):
+            return ordered
+        panel = (
+            self._read({"method": "get", "port": {"table": "pv"}}) if detailed or overview else None
+        )
+        rates = (
+            self._read(
+                {
+                    "method": "get",
+                    "port": {"table": "ps", "para": {"start": 0, "end": len(ordered)}},
+                }
+            )
+            if detailed or traffic
+            else None
+        )
+        metadata = None
+        if detailed or comments:
+            metadata = self._session.read(
+                "/tums/devConfig/v2/getPortInfoList",
+                {
+                    "projectId": self.project_id,
+                    "deviceIndex": self.device_id,
+                    "portIdList": [str(port.port_id) for port in ordered],
+                },
+            )
+            if isinstance(metadata, dict):
+                inventory.validate_target(metadata, self.project_id, self.device_id)
+                metadata = metadata.get("list")
+            if metadata is None:
+                raise ProtocolError("Missing port information list")
+        return telemetry.enrich_ports(ordered, overview=panel, traffic=rates, comments=metadata)
 
-    def get_poe_status(self, port_id: int) -> Port:
+    def get_poe_status(self, port_id: int, *, detailed: bool = False) -> Port:
         """Return one port's current measurements and PoE configuration."""
         normalize_ports([port_id])
-        for port in self.get_ports():
+        for port in self.get_ports(detailed=detailed):
             if port.port_id == port_id:
                 return port
         raise DeviceError(f"Port {port_id} is missing from this switch")
+
+    def get_poe_summary(self) -> telemetry.PoeSummary:
+        """Sum measured port power. The switch's own consumption is excluded."""
+        return telemetry.summarize_poe(self.get_ports())
+
+    def get_port_history(self, port_id: int, mode: str = "day") -> telemetry.PortHistory:
+        """Fetch a single port's speed curve without querying the current port table."""
+        normalize_ports([port_id])
+        if mode not in telemetry.HISTORY_MODES:
+            raise ValueError("mode must be hour, halfday, day or week")
+        result = self._session.read(
+            "/tums/stats/v1/getDeviceInterfaceSpeedSequence",
+            {
+                "projectId": self.project_id,
+                "devId": self.device_id,
+                "mode": mode,
+                "ifName": str(port_id),
+            },
+        )
+        if isinstance(result, dict):
+            inventory.validate_target(result, self.project_id, self.device_id)
+        return telemetry.parse_history(result, port_id, mode)
+
+    def get_vlan_mode(self) -> switch_config.VLANMode:
+        return switch_config.get_vlan_mode(self._read)
+
+    def get_vlans(self) -> list[switch_config.VLAN]:
+        return switch_config.get_vlans(self._read)
+
+    def get_vlan(self, vid: int) -> switch_config.VLAN:
+        if type(vid) is not int or not 1 <= vid <= 4094:
+            raise ValueError("VLAN ID must be an integer between 1 and 4094")
+        for vlan in self.get_vlans():
+            if vlan.vid == vid:
+                return vlan
+        raise DeviceError(f"VLAN {vid} is missing from this switch")
+
+    def get_lags(self) -> list[switch_config.LAG]:
+        return switch_config.get_lags(self._read)
+
+    def get_lag_capacity(self) -> switch_config.LAGCapacity:
+        return switch_config.get_lag_capacity(self._read)
+
+    def get_dhcp_snooping(self) -> switch_config.DHCPSnooping:
+        return switch_config.get_dhcp_snooping(self._read)
+
+    def get_loop_detection(self) -> switch_config.LoopDetection:
+        return switch_config.get_loop_detection(self._read)
+
+    def get_interfaces(self) -> list[switch_config.NetworkInterface]:
+        return switch_config.get_interfaces(self._read)
+
+    def get_details(self) -> dict[str, Any]:
+        return inventory.get_device_details(self._session.read, self.project_id, self.device_id)
+
+    def get_capabilities(self) -> dict[str, Any]:
+        return inventory.get_capabilities(self._session.read, self.project_id, self.device_id)
+
+    def check_update(self) -> dict[str, Any]:
+        return inventory.check_update(self._session.read, self.project_id, self.device_id)
 
     def repower(self, ports: int | Iterable[int]) -> RepowerResult:
         """Interrupt PoE on the selected ports. No automatic retry after dispatch."""
@@ -216,6 +333,113 @@ class SMBCloud:
 
     def get_devices(self, project_id: str, enterprise_id: str | None = None) -> list[Device]:
         return discovery.get_devices(self._session.read, project_id, enterprise_id)
+
+    def get_all_devices(self, enterprise_id: str | None = None) -> list[Device]:
+        """Enumerate projects, then read their complete inventories."""
+        return discovery.get_all_devices(self._session.read, enterprise_id)
+
+    def find_devices(
+        self,
+        *,
+        project_id: str | None = None,
+        enterprise_id: str | None = None,
+        name: str | None = None,
+        ip: str | None = None,
+        mac: str | None = None,
+        device_id: str | None = None,
+        online: bool | None = None,
+    ) -> list[Device]:
+        """Find all matches without guessing a target when names are ambiguous."""
+        return discovery.find_devices(
+            self._session.read,
+            project_id=project_id,
+            enterprise_id=enterprise_id,
+            name=name,
+            ip=ip,
+            mac=mac,
+            device_id=device_id,
+            online=online,
+        )
+
+    def get_offline_devices(
+        self, project_id: str | None = None, enterprise_id: str | None = None
+    ) -> list[Device]:
+        """Exclude all unknown and transitional states."""
+        return self.find_devices(project_id=project_id, enterprise_id=enterprise_id, online=False)
+
+    def get_device_details(self, project_id: str, device_id: str) -> dict[str, Any]:
+        return inventory.get_device_details(self._session.read, project_id, device_id)
+
+    def get_capabilities(self, project_id: str, device_id: str) -> dict[str, Any]:
+        return inventory.get_capabilities(self._session.read, project_id, device_id)
+
+    def check_update(self, project_id: str, device_id: str) -> dict[str, Any]:
+        """Check availability without starting a firmware update."""
+        return inventory.check_update(self._session.read, project_id, device_id)
+
+    def get_device_overview(
+        self, project_id: str, enterprise_id: str | None = None
+    ) -> dict[str, Any]:
+        return inventory.get_device_overview(self._session.read, project_id, enterprise_id)
+
+    def get_project_details(self, project_id: str) -> dict[str, Any]:
+        return inventory.get_project_details(self._session.read, project_id)
+
+    def get_regions(self, project_id: str) -> list[dict[str, Any]]:
+        return inventory.get_regions(self._session.read, project_id)
+
+    def get_alarms(
+        self,
+        enterprise_id: str,
+        *,
+        device_id: str | None = None,
+        unread_only: bool = False,
+        start: int = 0,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """Return one page and its server-reported total. No read receipts are sent."""
+        return alarms.get_alarms(
+            self._session.read,
+            enterprise_id,
+            device_id=device_id,
+            unread_only=unread_only,
+            start=start,
+            limit=limit,
+        )
+
+    def get_unread_alarms(
+        self,
+        enterprise_id: str,
+        *,
+        device_id: str | None = None,
+        start: int = 0,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        return self.get_alarms(
+            enterprise_id, device_id=device_id, unread_only=True, start=start, limit=limit
+        )
+
+    def get_unread_count(self, enterprise_id: str) -> int:
+        return alarms.get_unread_count(self._session.read, enterprise_id)
+
+    def get_poe_switches(
+        self, project_id: str, group_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Read the project's PoE dashboard, optionally scoped to a group."""
+        return poe.get_poe_switches(self._session.read, project_id, group_id)
+
+    def get_poe_switch_count(self, project_id: str, group_id: str | None = None) -> dict[str, int]:
+        return poe.get_poe_switch_count(self._session.read, project_id, group_id)
+
+    def get_poe_power_history(
+        self, project_id: str, mode: str = "day", *, group_id: str | None = None
+    ) -> dict[str, Any]:
+        return poe.history(self._session.read, project_id, group_id, mode, counts=False)
+
+    def get_poe_count_history(
+        self, project_id: str, mode: str = "day", *, group_id: str | None = None
+    ) -> dict[str, Any]:
+        return poe.history(self._session.read, project_id, group_id, mode, counts=True)
 
     def device(self, device_id: str) -> Device:
         """Fetch a fresh status snapshot with only the cloud device ID."""

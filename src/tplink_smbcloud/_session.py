@@ -47,6 +47,8 @@ def _result(response: httpx.Response, *, login: bool) -> object:
     code = data.get("error_code", data.get("code"))
     if type(code) is not int:
         raise ProtocolError("Missing or invalid cloud error code")
+    if "code" in data and (type(data["code"]) is not int or data["code"] != code):
+        raise ProtocolError("Conflicting cloud error codes")
     if code == 0:
         return data.get("result")
     if code in _CHALLENGES:

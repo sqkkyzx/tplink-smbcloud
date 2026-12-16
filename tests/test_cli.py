@@ -142,6 +142,13 @@ def test_chinese_name_with_ascii_output(monkeypatch: pytest.MonkeyPatch, cloud: 
     assert json.loads(buffer.getvalue())["data"][0]["name"] == "演示企业"
 
 
+def test_unpaired_surrogate_in_cloud_name(
+    capsys: pytest.CaptureFixture[str], cloud: MagicMock
+) -> None:
+    cloud.get_enterprises.return_value = [Enterprise("E1", "test\ud800")]
+    assert success(capsys, ["enterprises"])[0]["name"] == "test\ud800"
+
+
 @pytest.mark.parametrize(("status", "online"), [(0, False), (1, True), (2, None)])
 def test_status(
     status: int, online: bool | None, capsys: pytest.CaptureFixture[str], cloud: MagicMock
