@@ -1,0 +1,57 @@
+name: Publish to PyPI
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version from a published GitHub release, without the v prefix"
+        required: true
+        type: string
+      checksums_sha256:
+        description: "SHA-256 digest of the verified release's SHA256SUMS file"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: pypi-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'sqkkyzx/tplink-smbcloud' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/tplink-smbcloud/
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Fetch verified distributions without running project code
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          EXPECTED: ${{ inputs.checksums_sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]
+          tag="v$VERSION"
+          wheel="tplink_smbcloud-$VERSION-py3-none-any.whl"
+          sdist="tplink_smbcloud-$VERSION.tar.gz"
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease \
+            --jq '.isDraft == false and .isPrerelease == false' | grep -qx true
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+            --pattern SHA256SUMS --pattern "$wheel" --pattern "$sdist"
+          printf '%s  SHA256SUMS\n' "$EXPECTED" | sha256sum --check --strict
+          sha256sum "$wheel" "$sdist" | diff -u SHA256SUMS -
+          mkdir dist
+          mv "$wheel" "$sdist" dist/
+      - name: Publish with PyPI Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          skip-existing: true
