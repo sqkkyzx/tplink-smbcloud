@@ -4,7 +4,7 @@
 [![PyPI](https://img.shields.io/pypi/v/tplink-smbcloud)](https://pypi.org/project/tplink-smbcloud/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/sqkkyzx/tplink-smbcloud/blob/main/LICENSE)
 
-用 Python 管理 TP-Link 商云。可以跨项目查离线设备和告警，读取交换机端口功耗、速率、VLAN 和链路聚合配置，或对指定端口执行 PoE 重新上电。提供同步 `httpx` SDK 和 JSON 命令行工具。
+用 Python 管理 TP-Link 商云。可以跨项目查离线设备和告警，读取交换机端口功耗、速率、VLAN 和链路聚合配置，设置端口启停、PoE、限速和备注，修改设备名称，或对指定端口执行 PoE 重新上电。提供同步 `httpx` SDK 和 JSON 命令行工具。
 
 Unofficial Python client for TP-Link 商云 in mainland China. **Agents start with [AGENTS.md](https://github.com/sqkkyzx/tplink-smbcloud/blob/main/AGENTS.md)** for command selection, output, exit codes and safe write handling.
 
@@ -79,9 +79,9 @@ print(plan_repower(project_id, device_id, [12, 13]))  # 离线预览
 
 `poe_state` 可为 `on`、`off`、`unsupported`、`unknown`。它表示供电配置，`link` 表示网络链路。功耗 `power_w` 以瓦为单位，`null` 表示缺少读数。即使 PoE 已开启，端口也可能没有负载。
 
-## 0.3.0 常用查询
+## 常用查询
 
-从 0.1.0 升级时可以继续使用原有调用。新命令均为只读，完整参数和返回字段见 [API 参考](https://github.com/sqkkyzx/tplink-smbcloud/blob/main/docs/api.md)。
+以下命令均为只读。完整参数和返回字段见 [API 参考](https://github.com/sqkkyzx/tplink-smbcloud/blob/main/docs/api.md)。
 
 ```sh
 tplink-smbcloud find --offline
@@ -115,6 +115,34 @@ with SMBCloud.from_env() as cloud:
 - 汇总只计算端口已测得的输出功率。若 `complete=False`，先检查缺读数或状态未知的端口。`power_limit_w` 沿用旧字段名，表示功率告警阈值，推荐改读 `power_alert_w`。
 - 还可查询项目概览、根区域、设备能力、固件更新提示、LAG、DHCP Snooping、环路检测和管理 IPv4 接口。项目级 PoE 看板的四个接口依据网页实现和模拟数据开发，暂未用真实看板响应验证。
 
+## 0.4.0 配置变更
+
+以下命令都是**离线预览**，无需账号。确认项目、设备、物理端口和变更授权后，才可在选定的命令末尾加 `--execute`。每条命令只操作一个目标。
+
+```sh
+tplink-smbcloud set-poe --project-id demo --device-id sw1 --port 12 --state off
+tplink-smbcloud set-port-enabled --project-id demo --device-id sw1 --port 12 --state on
+tplink-smbcloud set-rate-limit --project-id demo --device-id sw1 --port 12 --ingress-mbps 50.125
+tplink-smbcloud clear-rate-limit --project-id demo --device-id sw1 --port 12
+tplink-smbcloud set-port-comment --project-id demo --device-id sw1 --port 12 --comment "会议室 AP"
+tplink-smbcloud rename-device --project-id demo --device-id sw1 --name "二楼交换机"
+```
+
+**关闭 PoE 会持续断电**，需要显式开启才恢复供电。若只想让端口断电再上电，请用下节的 `repower`。关闭物理端口可能中断网络。限速单位为 Mb/s，省略某方向会保留其原值，传 0 单独解除该方向限速。
+
+Python 可用 `plan_change` 预览并打印目标，确认后在绑定同一目标的交换机上调用 `switch.apply(plan)`。**直接调用 `switch.set_poe(12, False)` 等配置方法会执行写入。**
+
+```python
+from tplink_smbcloud import plan_change
+
+plan = plan_change("demo", "sw1", "set-rate-limit", port_id=12, ingress_mbps=50.125)
+print(plan.to_dict())
+```
+
+执行时先读当前配置。相同则返回 `changed=False`，无需下发。有变化时最多写一次，再读回核对。结果含 `before`、`after` 和 `verified`。**结果未知时不要自动重试**。端口硬件配置会拦截已识别的上联口、聚合成员及聚合状态不明的端口。
+
+新写操作已用模拟 HTTP 测试，部分请求字段已用历史数据比对，尚未在真实设备上验证变更。不同型号对单字段写入的支持可能不同。详见 [配置接口与验证范围](https://github.com/sqkkyzx/tplink-smbcloud/blob/main/docs/api.md#配置变更)。
+
 ## 重新上电会中断下游设备供电
 
 **确认目标交换机、物理端口和中断授权后再执行。** CLI 默认离线预览。只有加上完整的 `--execute` 才提交。可以重复 `--port` 选择多个端口。
@@ -135,6 +163,6 @@ tplink-smbcloud repower --project-id "$PROJECT_ID" --device-id "$DEVICE_ID" --po
 - [Agent 操作指南](https://github.com/sqkkyzx/tplink-smbcloud/blob/main/AGENTS.md)
 - [Apache-2.0 许可证](https://github.com/sqkkyzx/tplink-smbcloud/blob/main/LICENSE)
 
-开发环境使用 `uv sync --locked`。运行 `uv run pytest`、`uv run ruff check .`、`uv run ruff format --check .` 和 `uv run mypy`。测试使用合成数据和模拟 HTTP，不需要真实账号或交换机。
+开发环境使用 `uv sync --locked`。运行 `uv run pytest`、`uv run ruff check .`、`uv run ruff format --check .`、`uv run ruff check --select C90,PLR0912,PLR0915,S src` 和 `uv run mypy --strict src tests`。测试使用合成数据和模拟 HTTP，不需要真实账号或交换机。
 
 协议对照参考了 [tplink-port-scheduler-lite](https://github.com/pppyl/tplink-port-scheduler-lite) 的 Node.js 客户端和[商云控制台](https://smbcloud.tp-link.com.cn/login.html)的网页行为。[官方开放平台](https://open.tp-link.com.cn/tums/?item=-6)使用另一套认证和接口。本项目独立维护，与 TP-Link 无隶属关系。

@@ -26,6 +26,20 @@ def get_unread_count(post: _Post, enterprise_id: str) -> int:
     return count
 
 
+def _alarm_page(page: dict[str, Any], start: int, limit: int) -> tuple[int, list[Any]]:
+    total = _integer(page, "total")
+    rows = page.get("list")
+    if (
+        total < 0
+        or not isinstance(rows, list)
+        or len(rows) > limit
+        or (rows and start + len(rows) > total)
+        or (not rows and start < total)
+    ):
+        raise ProtocolError("Inconsistent alarm page")
+    return total, rows
+
+
 def get_alarms(
     post: _Post,
     enterprise_id: str,
@@ -61,16 +75,7 @@ def get_alarms(
             },
         )
     )
-    total = _integer(page, "total")
-    rows = page.get("list")
-    if (
-        total < 0
-        or not isinstance(rows, list)
-        or len(rows) > limit
-        or (rows and start + len(rows) > total)
-        or (not rows and start < total)
-    ):
-        raise ProtocolError("Inconsistent alarm page")
+    total, rows = _alarm_page(page, start, limit)
     alarms = []
     seen: set[str] = set()
     for row in map(_object, rows):

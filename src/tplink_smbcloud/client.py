@@ -12,8 +12,10 @@ from urllib.parse import quote, unquote
 import httpx
 
 from . import alarms, discovery, inventory, poe, switch_config, telemetry
+from ._apply import apply_change
 from ._session import WebSession
 from ._validation import parse_json, require_id
+from .changes import ChangePlan, ChangeResult, plan_change
 from .discovery import Device, Enterprise, Project
 from .errors import DeviceError, ProtocolError, WriteOutcomeUnknown
 from .ports import Port, format_ports, normalize_ports, parse_port_table
@@ -55,11 +57,17 @@ def _strings(obj: Any, transform: Callable[[str], str]) -> Any:
     return obj
 
 
-def _device_result(result: object, project_id: str, device_id: str) -> dict[str, Any]:
-    if not isinstance(result, dict):
-        raise ProtocolError("Missing switch response")
-    inventory.validate_target(result, project_id, device_id)
-    device = result.get("responseData")
+def _check_port_echo(reply: dict[str, Any], ports: tuple[int, ...]) -> None:
+    """Only check the selection when the switch echoes it in a write receipt."""
+    if "portId" in reply and (len(ports) != 1 or str(reply["portId"]) != str(ports[0])):
+        raise ProtocolError("Write receipt for a different port")
+    if "portIdList" in reply:
+        echoed = reply["portIdList"]
+        if not isinstance(echoed, list) or sorted(map(str, echoed)) != sorted(map(str, ports)):
+            raise ProtocolError("Write receipt for a different port selection")
+
+
+def _decode_device(device: Any) -> dict[str, Any]:
     try:
         if isinstance(device, str):
             device = parse_json(device)
@@ -68,16 +76,39 @@ def _device_result(result: object, project_id: str, device_id: str) -> dict[str,
         raise ProtocolError("Invalid switch response") from None
     if not isinstance(device, dict) or type(device.get("error_code")) is not int:
         raise ProtocolError("Missing or invalid switch error code")
+    return device
+
+
+def _device_result(
+    result: object, project_id: str, device_id: str, ports: tuple[int, ...] = ()
+) -> dict[str, Any]:
+    if not isinstance(result, dict):
+        raise ProtocolError("Missing switch response")
+    device = _decode_device(result.get("responseData"))
+    for layer in (result, device):
+        inventory.validate_target(layer, project_id, device_id)
+        if ports:
+            _check_port_echo(layer, ports)
+    for field in ("code", "error_code"):
+        if field in result and (type(result[field]) is not int or result[field] != 0):
+            raise ProtocolError("Conflicting passthrough error codes")
     code = device["error_code"]
     if "code" in device and (type(device["code"]) is not int or device["code"] != code):
         raise ProtocolError("Conflicting switch error codes")
     if code:
         message = {
+            -57603: "Cannot configure an aggregation member",
+            -57623: "Aggregation members must use the same administrative state",
+            -57631: "Rate limit conflict",
+            -57634: "Ingress rate outside the allowed range",
+            -57635: "Egress rate outside the allowed range",
             -57629: "PoE is disabled",
             -93699: "PoE is disabled",
             -57630: "PoE power cycle failed",
         }.get(code, "Switch rejected the request")
         raise DeviceError(message, code=code)
+    if any(layer.get("success", True) is not True for layer in (result, device)):
+        raise ProtocolError("Contradictory switch success flag")
     return device
 
 
@@ -96,9 +127,27 @@ class Switch:
     def _read(self, param: dict[str, Any], *, timed: bool = True) -> dict[str, Any]:
         if param.get("method") != "get":
             raise ValueError("Expected a read-only switch request")
-        return self._request(param, timed=timed)
+        body = self._body(param, timed=timed)
+        result = self._session.read(_TIMED if timed else _PASSTHROUGH, body)
+        return _device_result(result, self.project_id, self.device_id)
 
-    def _request(self, param: dict[str, Any], *, timed: bool = True) -> dict[str, Any]:
+    def _set_port(self, port_id: int, fields: dict[str, str]) -> None:
+        """Only the supported fields on one physical port may be sent."""
+        normalize_ports([port_id])
+        if not fields or not (
+            fields.keys() in ({"enable"}, {"poe_state"})
+            or fields.keys() <= {"ingress_bandwidth", "egress_bandwidth"}
+        ):
+            raise ValueError("Unsupported port configuration")
+        self._write_ports(
+            (port_id,),
+            {
+                "method": "set",
+                "port": {"table": "pl", "filter": [{"id": str(port_id)}], "para": fields},
+            },
+        )
+
+    def _body(self, param: dict[str, Any], *, timed: bool) -> dict[str, Any]:
         # The web console applies encodeURIComponent to values, not keys.
         body: dict[str, Any] = {
             "projectId": self.project_id,
@@ -107,19 +156,13 @@ class Switch:
         }
         if timed:
             body["timeout"] = 10_000
-        encoded = _strings(body, lambda value: quote(value, safe="-_.!~*'()"))
-        if param["method"] == "get":
-            result = self._session.read(_TIMED if timed else _PASSTHROUGH, encoded)
-            return _device_result(result, self.project_id, self.device_id)
-        if (
-            param.get("method") != "do"
-            or not timed
-            or "port_poe_reload" not in param.get("port", {})
-        ):
-            raise ValueError("Unsupported switch command")
-        result = self._session.write(_TIMED, encoded)
+        encoded: dict[str, Any] = _strings(body, lambda value: quote(value, safe="-_.!~*'()"))
+        return encoded
+
+    def _write_ports(self, ports: tuple[int, ...], param: dict[str, Any]) -> None:
+        result = self._session.write(_TIMED, self._body(param, timed=True))
         try:
-            return _device_result(result, self.project_id, self.device_id)
+            _device_result(result, self.project_id, self.device_id, ports)
         except ProtocolError:
             raise WriteOutcomeUnknown(
                 "Missing switch acknowledgement. Check the device before any further action"
@@ -256,20 +299,87 @@ class Switch:
     def check_update(self) -> dict[str, Any]:
         return inventory.check_update(self._session.read, self.project_id, self.device_id)
 
+    def apply(self, plan: ChangePlan) -> ChangeResult:
+        """Perform one previously planned change, including fresh checks and readback."""
+        return apply_change(self, plan)
+
+    def set_poe(self, port_id: int, enabled: bool) -> ChangeResult:
+        """Change a port's persistent PoE setting. Disabling it interrupts power."""
+        return self.apply(
+            plan_change(
+                self.project_id, self.device_id, "set-poe", port_id=port_id, enabled=enabled
+            )
+        )
+
+    def set_port_enabled(self, port_id: int, enabled: bool) -> ChangeResult:
+        """Enable or disable the physical port administratively."""
+        return self.apply(
+            plan_change(
+                self.project_id,
+                self.device_id,
+                "set-port-enabled",
+                port_id=port_id,
+                enabled=enabled,
+            )
+        )
+
+    def set_rate_limit(
+        self,
+        port_id: int,
+        *,
+        ingress_mbps: float | str | None = None,
+        egress_mbps: float | str | None = None,
+    ) -> ChangeResult:
+        """Set one or both directions. Zero clears a limit. None leaves it unchanged."""
+        return self.apply(
+            plan_change(
+                self.project_id,
+                self.device_id,
+                "set-rate-limit",
+                port_id=port_id,
+                ingress_mbps=ingress_mbps,
+                egress_mbps=egress_mbps,
+            )
+        )
+
+    def clear_rate_limit(self, port_id: int) -> ChangeResult:
+        """Remove both rate limits from one port."""
+        return self.apply(
+            plan_change(self.project_id, self.device_id, "clear-rate-limit", port_id=port_id)
+        )
+
+    def set_port_comment(self, port_id: int, comment: str) -> ChangeResult:
+        """Change the cloud comment, retaining the connected device type. Empty clears it."""
+        return self.apply(
+            plan_change(
+                self.project_id,
+                self.device_id,
+                "set-port-comment",
+                port_id=port_id,
+                comment=comment,
+            )
+        )
+
+    def rename(self, name: str) -> ChangeResult:
+        """Rename the device in its current project and group."""
+        return self.apply(plan_change(self.project_id, self.device_id, "rename-device", name=name))
+
     def repower(self, ports: int | Iterable[int]) -> RepowerResult:
         """Interrupt PoE on the selected ports. No automatic retry after dispatch."""
         plan = plan_repower(self.project_id, self.device_id, ports)
+        with self._session.serialized():
+            return self._repower(plan)
+
+    def _repower(self, plan: RepowerPlan) -> RepowerResult:
         current = {p.port_id: p for p in self.get_ports()}
         for port_id in plan.ports:
             if port_id not in current:
                 raise DeviceError(f"Port {port_id} is missing from this switch")
             if current[port_id].poe_state != "on":
                 raise DeviceError(f"PoE is not confirmed on for port {port_id}")
-        self._request(
-            {
-                "method": "do",
-                "port": {"port_poe_reload": {"id": format_ports(plan.ports)}},
-            }
+        self._write_ports(
+            plan.ports,
+            {"method": "do", "port": {"port_poe_reload": {"id": format_ports(plan.ports)}}},
         )
         return RepowerResult(self.project_id, self.device_id, plan.ports, accepted=True)
 
@@ -369,6 +479,10 @@ class SMBCloud:
 
     def get_device_details(self, project_id: str, device_id: str) -> dict[str, Any]:
         return inventory.get_device_details(self._session.read, project_id, device_id)
+
+    def rename_device(self, project_id: str, device_id: str, name: str) -> ChangeResult:
+        """Change a device's name and verify it by reading back the metadata."""
+        return self.switch(project_id, device_id).rename(name)
 
     def get_capabilities(self, project_id: str, device_id: str) -> dict[str, Any]:
         return inventory.get_capabilities(self._session.read, project_id, device_id)

@@ -79,7 +79,9 @@ def _rows(device: dict[str, Any], table: str, ports: dict[int, Port]) -> dict[in
     return result
 
 
-def _overview(ports: dict[int, Port], device: dict[str, Any]) -> None:
+def panel_words(ports: dict[int, Port], device: dict[str, Any]) -> dict[int, int]:
+    """Decode the complete pv table for both telemetry and port write preflight."""
+    words = {}
     for port_id, row in _rows(device, "pv", ports).items():
         fields = row.split(";")
         if len(fields) < 2:
@@ -88,6 +90,12 @@ def _overview(ports: dict[int, Port], device: dict[str, Any]) -> None:
         word = _number(fields[3] if len(fields) >= 4 else fields[-1], "overview status")
         if word >= 1 << 17:
             raise ProtocolError("Unsupported port overview status width")
+        words[port_id] = word
+    return words
+
+
+def _overview(ports: dict[int, Port], device: dict[str, Any]) -> None:
+    for port_id, word in panel_words(ports, device).items():
         poe_enabled = ((word >> 12) & 3) == 3
         ports[port_id] = replace(
             ports[port_id],

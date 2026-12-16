@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from threading import RLock
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import unquote
 from uuid import uuid4
 
@@ -50,7 +52,13 @@ def _result(response: httpx.Response, *, login: bool) -> object:
     if "code" in data and (type(data["code"]) is not int or data["code"] != code):
         raise ProtocolError("Conflicting cloud error codes")
     if code == 0:
+        if data.get("success", True) is not True:
+            raise ProtocolError("Conflicting cloud success flag")
         return data.get("result")
+    return _raise_cloud_error(code, login=login)
+
+
+def _raise_cloud_error(code: int, *, login: bool) -> NoReturn:
     if code in _CHALLENGES:
         raise VerificationRequired(
             "Complete interactive verification in the web console", code=code
@@ -110,6 +118,12 @@ class WebSession:
         )
         self._authenticated = False
         self._lock = RLock()
+
+    @contextmanager
+    def serialized(self) -> Iterator[None]:
+        """Keep preflight, dispatch and readback together within this client."""
+        with self._lock:
+            yield
 
     def close(self) -> None:
         with self._lock:

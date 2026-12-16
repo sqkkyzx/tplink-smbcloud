@@ -45,6 +45,7 @@ class Port:
     poe_abnormal: bool | None = None
     up_mbps: float | None = None
     down_mbps: float | None = None
+    port_type: str | None = None
 
 
 _SPEEDS = {1: "10M", 2: "100M", 3: "1000M", 4: "2500M", 5: "5000M", 6: "10G"}
@@ -147,6 +148,7 @@ def _decode_row(key: str, row: str) -> Port:
         terminal_detection=detection,
         power_alert_w=alert,
         power_alert_max_w=max_alert,
+        port_type=fields[11] if len(fields) == 12 and fields[11] not in ("", "-1") else None,
     )
 
 

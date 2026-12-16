@@ -47,7 +47,7 @@
 
 ### 交换机端口和配置
 
-本表 CLI 均需附上 `--project-id P --device-id D`。配置查询只读。
+本表 CLI 均需附上 `--project-id P --device-id D`。下表均为只读。
 
 | CLI 子命令 | Python 方法 | 结果 |
 | --- | --- | --- |
@@ -88,6 +88,48 @@
 | `poe-count` | `cloud.get_poe_switch_count(P)` | 字典，`online_count` 和 `offline_count` |
 | `poe-power-history` | `cloud.get_poe_power_history(P, mode="day")` | 字典，`mode`、`end_ts` 和 `points`，每点含 `ts`、`power_w` |
 | `poe-count-history` | `cloud.get_poe_count_history(P, mode="day")` | 同上，每点含 `ts`、`normal_count`、`high_count` |
+
+### 配置变更
+
+0.4.0 新增以下六个命令。CLI 均需 `--project-id P --device-id D`。省略 `--execute` 时只检查参数，输出离线预览，不会登录或核验设备。端口变更只能选择一个物理口。**表中 Python 方法均会执行真实变更**，使用前先确认目标、期望值和操作授权。
+
+| 任务 | CLI 子命令及示例 | Python 方法 |
+| --- | --- | --- |
+| 控制供电 | `set-poe --port 12 --state on` | `switch.set_poe(12, True)` |
+| 端口启停 | `set-port-enabled --port 12 --state off` | `switch.set_port_enabled(12, False)` |
+| 进出限速 | `set-rate-limit --port 12 --ingress-mbps 10.125 --egress-mbps 20` | `switch.set_rate_limit(12, ingress_mbps=10.125, egress_mbps=20)` |
+| 解除双向限速 | `clear-rate-limit --port 12` | `switch.clear_rate_limit(12)` |
+| 端口云端备注 | `set-port-comment --port 12 --comment "北门 AP"` | `switch.set_port_comment(12, "北门 AP")` |
+| 设备改名 | `rename-device --name "北楼交换机"` | `cloud.rename_device(P, D, "北楼交换机")` 或 `switch.rename("北楼交换机")` |
+
+**从预览到执行**。SDK 的 `plan_change(P, D, action, ...)` 使用 CLI 子命令名作为第三个参数。开关传 `enabled=True` 或 `False`，端口传 `port_id=N`，其余关键字同表中方法。返回的 `ChangePlan` 只存储目标和期望值，不缓存设备状态。用 `plan.to_dict()` 查看预览，`switch.apply(plan)` 只接受与当前项目和设备一致的计划。
+
+```python
+from tplink_smbcloud import plan_change
+
+plan = plan_change("demo", "sw1", "set-poe", port_id=12, enabled=False)
+print(plan.to_dict())
+```
+
+对应 CLI 的离线预览为
+
+```json
+{"ok":true,"command":"set-poe","data":{"project_id":"demo","device_id":"sw1","action":"set-poe","port_id":12,"changes":{"poe_state":"off"},"execute":false}}
+```
+
+**输入和影响**
+
+- 开关只接受 `on` 或 `off`。关闭 PoE 会持续断电。重新上电请用下节的 `repower`。关闭物理端口可能断网。开启被检测到环路阻塞的端口会被拒绝。
+- 入口为流入交换机的方向，出口为流出交换机的方向。至少指定一个方向，省略的方向保持原状，0 表示解除。单位 Mb/s，传十进制数或字符串，最多三位小数，离线范围 0 至 10000。执行时正值不能超过端口最大速率，无法确定最大速率时拒绝设置正值。编码为整数 kb/s 的小写十六进制字符串。
+- 备注最多 32 个字符，可传 `--clear` 或 `switch.set_port_comment(12, "")` 清空。设备名不允许首尾空格。两者都拒绝控制字符、表情和纯空白。设备名预览按 40 个长度单位检查，中文通常计 2。执行时按机型收紧，智能交换机上限 32，中文计 3，允许常用汉字、英文字母、数字、空格、连字符和下划线。
+
+**预检、写入和回读**
+
+1. 读取最新配置。若目标值一致，跳过写入，返回 `changed=False`、`verified=True`。同一客户端将预检、写入和读回串行执行，无法阻止其他会话并发改动。
+2. 修改硬件配置时先读取完整的 `port.pl`，需要写入时再读取 `port.pv`。上联、聚合成员、聚合状态未知、聚合阻塞、端口管理状态冲突时停止。PoE 配置以 `pl` 为准，面板仅用于确认支持情况。空载端口可配置为开启而当前功耗为零。
+3. 通过 `passthroughWithTimeout` 的 `method=set`、`port.table=pl` 和单口过滤条件，只提交变化的 `enable`、`poe_state` 或限速字段。拒绝或超时均不会改发整张表单。读回核对目标字段以及端口启停、PoE、PVID、聚合、协商、环路检测开关、功率阈值、限速等可解码配置，排除功耗和链路速率等瞬时值。
+4. 改备注先验证端口存在，然后用 `getPortInfoList` 读取单口，提交 `/tums/devConfig/v1/batchSetPortInfo` 并保留原连接设备类型。自定义类型使用 ID，内置类型使用名称。改名从 `getNmsDeviceDetails` 核对权限和堆叠角色，向 `/tums/deviceManager/v1/setDeviceInfo` 提交名称并保留位置和分组。两种操作均重新查询相应元数据，核对保留字段。
+5. 成功的 `ChangeResult` 包含 `action`、`project_id`、`device_id`、`port_id`（改名为 `None`）、`before`、`after`、`changed` 和 `verified`。前后值只列请求字段。配置确认成功后仍需另查下游设备可用性。未收到可信回执、读回失败或配置不符时抛出 `WriteOutcomeUnknown`，CLI 退出码为 5。即使是商云缓存延迟，也请先另行读回，禁止自动重发或回滚。
 
 ### 重新上电
 
@@ -136,5 +178,7 @@ SDK 远程异常均继承 `SMBCloudError`，均有 `.code` 属性。处理 `Writ
 清单中的 `deviceIndex` 和交换机透传的 `devId` 使用同一设备 ID。查询走 `port.pl` 表，重上电走 `port.port_poe_reload`。仅透传请求递归编码字符串值。商云外层和设备内层均须返回整数 0 才认定成功。缺少回执、错误码类型不符和重复 JSON 键均视作异常。
 
 部分配置查询用不带超时参数的 `/tums/devConfig/v1/passthrough`。端口备注取自 `getPortInfoList`，实时速率和面板状态分别来自 `port.ps` 和 `port.pv`，端口速率历史来自 `getDeviceInterfaceSpeedSequence`。遇到冲突的错误码、透传目标不一致时，预检会停止，写入后的异常回执会触发 `WriteOutcomeUnknown`。
+
+0.4.0 依据商云网页实现和历史端口保存记录开发。端口启停有网页单字段请求依据。PoE 和限速复用同一表的字段，历史记录只覆盖完整表单提交。离线比对了生成的端口字段和备注请求，设备名称修改根据网页实现构造。所有新增变更通过模拟 HTTP 验证，未在生产设备实测，具体固件是否接受部分字段仍需核实。
 
 0.3.0 用历史网页响应离线核对项目、设备、告警、TL-SG2024MP 的 24 口数据和配置，以及单口重新上电请求体和回执。登录、异常和多口操作用模拟 HTTP 测试。项目级 PoE 看板、告警 v3 的额外筛选和翻页组合、有新固件时的版本提取仅做模拟测试。未登录生产环境或对真实设备断电。其他型号和固件需要单独核验。请勿把账号、会话、HAR、原始响应或真实设备清单附在公开问题中。

@@ -16,6 +16,11 @@ def parse_json(content: bytes | str) -> object:
 
 
 def require_id(value: str, field: str) -> str:
-    if not isinstance(value, str) or not value or any(c.isspace() for c in value):
+    if (
+        not isinstance(value, str)
+        or not value
+        or not value.isprintable()
+        or any(c.isspace() for c in value)
+    ):
         raise ValueError(f"{field} must be a non-empty string without whitespace")
     return value

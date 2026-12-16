@@ -111,30 +111,36 @@ def _rows(send: _Send, module: str, table: str, max_id: int) -> Iterator[tuple[i
         if total is not None and count != total:
             raise ProtocolError("Switch table size changed during pagination")
         total = count
-        rows = page.get(table)
-        if not isinstance(rows, list):
-            raise ProtocolError("Missing switch configuration table")
-        for row in rows:
-            if not isinstance(row, dict) or not row:
-                raise ProtocolError("Malformed switch configuration row")
-            for key, value in row.items():
-                if not isinstance(key, str) or not isinstance(value, str):
-                    raise ProtocolError("Malformed switch configuration entry")
-                if value == "":
-                    continue
-                row_id = _number(key.removeprefix(f"{table}_"), max_id, minimum=1)
-                if key != f"{table}_{row_id}" or row_id in seen or len(seen) >= total:
-                    raise ProtocolError("Inconsistent or duplicate switch configuration entry")
-                seen.add(row_id)
-                yield row_id, value
+        for row_id, value in _entries(page.get(table), table, max_id):
+            if row_id in seen or len(seen) >= total:
+                raise ProtocolError("Inconsistent or duplicate switch configuration entry")
+            seen.add(row_id)
+            yield row_id, value
         if len(seen) == start and start < total:
             raise ProtocolError("Incomplete switch configuration table")
+
+
+def _entries(rows: object, table: str, max_id: int) -> Iterator[tuple[int, str]]:
+    if not isinstance(rows, list):
+        raise ProtocolError("Missing switch configuration table")
+    for row in rows:
+        if not isinstance(row, dict) or not row:
+            raise ProtocolError("Malformed switch configuration row")
+        for key, value in row.items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                raise ProtocolError("Malformed switch configuration entry")
+            if value == "":
+                continue
+            row_id = _number(key.removeprefix(f"{table}_"), max_id, minimum=1)
+            if key != f"{table}_{row_id}":
+                raise ProtocolError("Inconsistent switch configuration key")
+            yield row_id, value
 
 
 def _mask(value: str) -> tuple[int, ...]:
     # The least significant bit is port 1. Keep the integer exact above 32/53 bits.
     bits = _number(value, _MAX_PORT_MASK)
-    return tuple(i for i, bit in enumerate(reversed(bin(bits)[2:]), 1) if bit == "1")
+    return tuple(i for i, bit in enumerate(reversed(f"{bits:b}"), 1) if bit == "1")
 
 
 def get_vlan_mode(send: _Send) -> VLANMode:
@@ -241,7 +247,7 @@ def get_interfaces(send: _Send) -> list[NetworkInterface]:
     mask = _address(info.get("subnet_mask"))
     if mask:
         try:
-            if str(IPv4Network(("0.0.0.0", mask)).netmask) != mask:
+            if str(IPv4Network((0, mask)).netmask) != mask:
                 raise ValueError
         except ValueError:
             raise ProtocolError("Invalid management interface subnet mask") from None

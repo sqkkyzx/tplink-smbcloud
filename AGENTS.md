@@ -29,7 +29,7 @@ uv run tplink-smbcloud ports --project-id "$PROJECT_ID" --device-id "$DEVICE_ID"
 - `ports` returns one port with `--port N` or an array without it. Check
   `poe_state` separately from `link`. A null `power_w` means no reading.
 
-## Choose a read in 0.3.0
+## Choose a read
 
 See [docs/api.md](docs/api.md) for the SDK mapping. All commands below are
 read-only. CLI flags are explicit. Use `tplink-smbcloud COMMAND --help`.
@@ -54,6 +54,37 @@ read-only. CLI flags are explicit. Use `tplink-smbcloud COMMAND --help`.
   Check `poe-summary.complete` before quoting total measured watts.
 - Check `vlan-mode` before treating stored 802.1Q VLANs as active.
   A port's configured device type cannot establish the identity of a load.
+
+## Change one setting in 0.4.0
+
+All six commands below use `--project-id P --device-id D`. They preview offline
+unless the exact `--execute` flag is present. Port changes require a single
+physical port. Confirm the user's authorization for the exact target and
+requested change before execution. Do not infer permission from a read.
+
+| Goal | CLI subcommand and example options | Python method that executes |
+| --- | --- | --- |
+| Persistent PoE setting | `set-poe --port 12 --state off` | `switch.set_poe(12, False)` |
+| Administrative state | `set-port-enabled --port 12 --state on` | `switch.set_port_enabled(12, True)` |
+| Limit one or both directions | `set-rate-limit --port 12 --ingress-mbps 50.125` | `switch.set_rate_limit(12, ingress_mbps=50.125)` |
+| Remove both limits | `clear-rate-limit --port 12` | `switch.clear_rate_limit(12)` |
+| Cloud comment | `set-port-comment --port 12 --comment "Office AP"` | `switch.set_port_comment(12, "Office AP")` |
+| Rename device | `rename-device --name "Switch A"` | `switch.rename("Switch A")` |
+
+- Both state commands accept `--state on` or `--state off`. PoE off persists. For a
+  power cycle, use `repower`. Disabling a port can disconnect users.
+- For rates, 0 clears that direction. Omit a direction to keep its current
+  setting. Use `--egress-mbps` for traffic leaving the switch. To remove a
+  comment, pass `--clear` instead of `--comment` or use the empty Python string.
+- In Python, `plan_change("demo", "sw1", "set-poe", port_id=12, enabled=False)`
+  is offline. `switch.apply(plan)` executes only on the matching target.
+- Preview checks arguments only. Read `ports --detailed` or `details` first.
+  Live mutations skip unchanged settings and verify configuration by readback.
+  Inspect `changed`, `verified`, `before`, and `after`. A successful readback
+  does not prove downstream connectivity or power delivery.
+- Hardware changes guard uplinks and aggregate members. Treat missing evidence
+  or a refused preflight as a stop. Never retry automatically or fall back to
+  a full port form. New writes have offline test coverage only.
 
 ## Repower interrupts downstream power
 
@@ -90,6 +121,7 @@ verification in the web console. `--help` and `--version` emit plain text.
 ## Development
 
 Use synthetic data and offline tests. Run `uv run pytest`, `uv run ruff check .`,
-`uv run ruff format --check .` and `uv run mypy`.
+`uv run ruff format --check .`, `uv run ruff check --select C90,PLR0912,PLR0915,S src`
+and `uv run mypy --strict src tests` before pushing.
 Never open a PR, including a draft, unless the user explicitly requests one
 and then confirms the specific branch to submit. A push does not authorize a PR.

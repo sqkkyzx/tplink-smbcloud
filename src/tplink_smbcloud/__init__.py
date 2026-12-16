@@ -1,5 +1,6 @@
 """Python SDK for the domestic TP-Link SMBCloud web console."""
 
+from .changes import ChangePlan, ChangeResult, plan_change
 from .client import RepowerPlan, RepowerResult, SMBCloud, Switch, plan_repower
 from .discovery import Device, Enterprise, Project
 from .errors import (
@@ -26,6 +27,8 @@ from .telemetry import PoeSummary, PortHistory, SpeedPoint, summarize_poe
 
 __all__ = [
     "AuthenticationError",
+    "ChangePlan",
+    "ChangeResult",
     "CloudError",
     "DHCPSnooping",
     "Device",
@@ -51,6 +54,7 @@ __all__ = [
     "VLANMode",
     "VerificationRequired",
     "WriteOutcomeUnknown",
+    "plan_change",
     "plan_repower",
     "summarize_poe",
 ]

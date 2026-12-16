@@ -34,7 +34,8 @@ jobs:
         run: |
           uv run --locked ruff check .
           uv run --locked ruff format --check .
-          uv run --locked mypy
+          uv run --locked ruff check --select C90,PLR0912,PLR0915,S src
+          uv run --locked mypy --strict src tests
       - name: Test distribution outside the checkout
         if: matrix.python == '3.13'
         run: |
@@ -43,4 +44,6 @@ jobs:
           uv pip install --python "$RUNNER_TEMP/installed/bin/python" dist/*.whl
           cd "$RUNNER_TEMP"
           installed/bin/tplink-smbcloud demo
+          installed/bin/tplink-smbcloud set-poe --project-id demo --device-id demo --port 3 --state off
+          installed/bin/tplink-smbcloud set-rate-limit --project-id demo --device-id demo --port 3 --ingress-mbps 12.125
           installed/bin/python -m tplink_smbcloud repower --project-id demo --device-id demo --port 3

@@ -74,7 +74,8 @@ def test_extended_port_fields_preserve_legacy_constructor() -> None:
 def test_unrecognized_optional_features_preserve_basic_port_state(value: str) -> None:
     _, (port,) = parse_port_table(table([{"pl_1": f"1;1;0;300;12;0;0;449153;{value}"}]))
     assert (port.poe_state, port.power_w) == ("on", 1.2)
-    assert port.terminal_detection is port.permanent_poe is port.fast_poe is None
+    assert port.terminal_detection is None
+    assert port.permanent_poe is None and port.fast_poe is None
 
 
 def test_legacy_fields_and_missing_values() -> None:
