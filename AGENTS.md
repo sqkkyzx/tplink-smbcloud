@@ -86,6 +86,33 @@ requested change before execution. Do not infer permission from a read.
   or a refused preflight as a stop. Never retry automatically or fall back to
   a full port form. New writes have offline test coverage only.
 
+## Choose the authorized PoE action
+
+- For a single basic read, use `switch.get_poe_status(12)`. This requests one
+  window. Detailed mode still joins full tables. Never infer a physical ID
+  from the row index. Use positive port numbers up to 65535.
+- Use `set-poe --state on` for enable-only authorization and `repower` for
+  cycle-only authorization. Both require a valid power reading before a write.
+  Repower checks the whole selection and its panel before one dispatch.
+  Its optional `--min-power-w` or Python `min_power_w` defaults to 0 W.
+- Only when both actions are authorized, use the following offline preview.
+  Add `--execute` to run it. **Python executes directly** with
+  `switch.recover_poe(12, min_power_w=1.0)`. There is no need for a
+  separate power check. The method obtains a fresh reading on each call.
+
+```sh
+uv run tplink-smbcloud recover-poe --project-id "$PROJECT_ID" --device-id "$DEVICE_ID" --port 12 --min-power-w 1
+```
+
+Read `action` even after exit 0. The default threshold is 1 W for recovery.
+An enabled port at or above threshold returns `repower` after acknowledgement.
+A disabled port with a reading, including 0 W, returns `enable` after a
+verified configuration readback. Neither confirms downstream availability.
+A missing reading or low load on an enabled port returns `skipped` with
+`reason=missing_power` or `below_threshold`. Missing power also skips enable.
+Unknown or unsupported PoE raises an error. Do not fall back to a second
+action. The minimal PoE setting write has only been exercised offline.
+
 ## Repower interrupts downstream power
 
 ```sh

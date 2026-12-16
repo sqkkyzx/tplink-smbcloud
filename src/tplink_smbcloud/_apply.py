@@ -1,4 +1,4 @@
-"""One configuration write at most, followed by an independent readback."""
+"""Serialized switch operations. Verify settings by readback and never retry writes."""
 
 from __future__ import annotations
 
@@ -7,9 +7,9 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from . import _metadata, telemetry
-from .changes import ChangePlan, ChangeResult
+from .changes import ChangePlan, ChangeResult, PoeRecoveryResult, plan_change
 from .errors import DeviceError, SMBCloudError, WriteOutcomeUnknown
-from .ports import Port
+from .ports import Port, format_ports
 
 if TYPE_CHECKING:
     from .client import Switch
@@ -113,22 +113,30 @@ def _patch(plan: ChangePlan, port: Port) -> dict[str, str]:
     return fields
 
 
-def _check_panel(switch: Switch, ports: dict[int, Port], port: Port, plan: ChangePlan) -> None:
-    if port.lag_id != 0:
+def _check_panel(
+    switch: Switch,
+    total: int,
+    ports: dict[int, Port],
+    *,
+    poe: bool,
+    enabling: bool = False,
+) -> None:
+    if any(port.lag_id != 0 for port in ports.values()):
         raise DeviceError("Cannot configure a LAG member or a port with unknown LAG membership")
     panel = switch._read({"method": "get", "port": {"table": "pv"}})
-    flags = telemetry.panel_words(ports, panel)[port.port_id]
+    words = telemetry.panel_words(ports, panel, expected_total=total)
+    for port_id, port in ports.items():
+        _check_flags(port, words[port_id], poe=poe, enabling=enabling)
+
+
+def _check_flags(port: Port, flags: int, *, poe: bool, enabling: bool) -> None:
     if flags & 1 or flags & (1 << 10):
         raise DeviceError("Cannot change an uplink or an aggregation-blocked port")
-    if (
-        plan.action == "set-port-enabled"
-        and plan.enabled
-        and (port.loop_blocked or flags & (1 << 14))
-    ):
+    if enabling and (port.loop_blocked or flags & (1 << 14)):
         raise DeviceError("Cannot enable a loop-blocked port")
     # The panel can report no power on an enabled port with no load. Only
     # check support here. The configured state comes exclusively from pl.
-    if plan.action == "set-poe" and ((flags >> 12) & 3) in (0, 1):
+    if poe and ((flags >> 12) & 3) in (0, 1):
         raise DeviceError("Port panel does not confirm PoE support")
     if bool(flags & (1 << 16)) != port.enabled:
         raise DeviceError("Port status changed during preflight. Refresh the port table")
@@ -138,20 +146,28 @@ def _configuration(port: Port) -> dict[str, Any]:
     return {field: getattr(port, field) for field in _CONFIG}
 
 
-def _port(switch: Switch, plan: ChangePlan, port_id: int) -> ChangeResult:
-    ports = {port.port_id: port for port in switch.get_ports()}
-    if port_id not in ports:
-        raise DeviceError(f"Port {port_id} is missing from this switch")
-    before = ports[port_id]
+def _port(switch: Switch, plan: ChangePlan, total: int, before: Port) -> ChangeResult:
+    port_id = before.port_id
     patch = _patch(plan, before)
     if not patch:
         return _result(plan, before, before)
-    _check_panel(switch, ports, before, plan)
+    if plan.action == "set-poe" and before.power_w is None:
+        raise DeviceError("Cannot change PoE without a power reading")
+    _check_panel(
+        switch,
+        total,
+        {port_id: before},
+        poe=plan.action == "set-poe",
+        enabling=plan.action == "set-port-enabled" and plan.enabled is True,
+    )
     expected = {**_configuration(before), **plan.changes}
     switch._set_port(port_id, patch)
 
     def read() -> dict[str, Any]:
-        return _configuration(switch.get_poe_status(port_id))
+        count, port = switch._single_port(port_id)
+        if count != total:
+            raise DeviceError("Port count changed after the write")
+        return _configuration(port)
 
     actual = _verify(read, expected)
     return ChangeResult(
@@ -178,4 +194,49 @@ def apply_change(switch: Switch, plan: ChangePlan) -> ChangeResult:
             raise ValueError("Missing port ID")
         if plan.comment is not None:
             return _comment(switch, plan, plan.port_id, plan.comment)
-        return _port(switch, plan, plan.port_id)
+        total, before = switch._single_port(plan.port_id)
+        return _port(switch, plan, total, before)
+
+
+def _cycle(switch: Switch, total: int, selected: dict[int, Port], minimum: float) -> None:
+    for port_id, port in selected.items():
+        if port.poe_state != "on":
+            raise DeviceError(f"PoE is not confirmed on for port {port_id}")
+        if port.power_w is None or port.power_w < minimum:
+            raise DeviceError(f"Missing or insufficient power reading on port {port_id}")
+    _check_panel(switch, total, selected, poe=True)
+    ids = tuple(selected)
+    switch._write_ports(
+        ids, {"method": "do", "port": {"port_poe_reload": {"id": format_ports(ids)}}}
+    )
+
+
+def repower(switch: Switch, ids: tuple[int, ...], minimum: float) -> None:
+    if len(ids) == 1:
+        total, port = switch._single_port(ids[0])
+        _cycle(switch, total, {port.port_id: port}, minimum)
+        return
+    ports = {port.port_id: port for port in switch.get_ports()}
+    for port_id in ids:
+        if port_id not in ports:
+            raise DeviceError(f"Port {port_id} is missing from this switch")
+    _cycle(switch, len(ports), {port_id: ports[port_id] for port_id in ids}, minimum)
+
+
+def recover_poe(switch: Switch, port_id: int, minimum: float) -> PoeRecoveryResult:
+    total, port = switch._single_port(port_id)
+    if port.poe_state not in ("on", "off"):
+        raise DeviceError("PoE support and state must be known before recovery")
+    snapshot = (switch.project_id, switch.device_id, port_id, port.poe_state, port.power_w)
+    if port.power_w is None:
+        return PoeRecoveryResult(*snapshot, "skipped", False, False, "missing_power")
+    if port.poe_state == "off":
+        plan = plan_change(
+            switch.project_id, switch.device_id, "set-poe", port_id=port_id, enabled=True
+        )
+        change = _port(switch, plan, total, port)
+        return PoeRecoveryResult(*snapshot, "enable", change.changed, change.verified)
+    if port.power_w < minimum:
+        return PoeRecoveryResult(*snapshot, "skipped", False, False, "below_threshold")
+    _cycle(switch, total, {port_id: port}, minimum)
+    return PoeRecoveryResult(*snapshot, "repower", True, False)

@@ -162,6 +162,7 @@ def parse_port_table(device: Mapping[str, object]) -> tuple[int, list[Port]]:
     if not isinstance(rows, list):
         raise ProtocolError("Expected a switch port list")
 
+    seen: set[str] = set()
     found: dict[int, Port] = {}
     for row in rows:
         if not isinstance(row, dict) or not row:
@@ -169,12 +170,13 @@ def parse_port_table(device: Mapping[str, object]) -> tuple[int, list[Port]]:
         for key, value in row.items():
             if not isinstance(key, str) or not isinstance(value, str):
                 raise ProtocolError("Malformed switch port data")
+            if key in seen:
+                raise ProtocolError("Duplicate port ID on one page")
+            seen.add(key)
             if value == "":
                 # The controller can return a slot for every port on each page.
                 continue
             parsed = _decode_row(key, value)
-            if parsed.port_id in found:
-                raise ProtocolError("Duplicate port ID on one page")
             found[parsed.port_id] = parsed
     if len(found) > total:
         raise ProtocolError("Switch returned more ports than its reported count")
@@ -191,8 +193,8 @@ def normalize_ports(ports: int | Iterable[int]) -> tuple[int, ...]:
         raise ValueError("Expected a port number or an iterable of port numbers")
     selected: set[int] = set()
     for port_id in ports:
-        if type(port_id) is not int or port_id <= 0:
-            raise ValueError("Each port number must be a positive integer")
+        if type(port_id) is not int or not 1 <= port_id <= 65535:
+            raise ValueError("Each port number must be an integer from 1 to 65535")
         selected.add(port_id)
     if not selected:
         raise ValueError("Select at least one port")

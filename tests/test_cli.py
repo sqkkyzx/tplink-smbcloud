@@ -5,12 +5,12 @@ from __future__ import annotations
 import io
 import json
 import runpy
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import MagicMock
 
 import pytest
 
-from tplink_smbcloud import RepowerResult, SMBCloud, cli
+from tplink_smbcloud import PoeRecoveryResult, RepowerResult, SMBCloud, cli
 from tplink_smbcloud.discovery import Device, Enterprise, Project
 from tplink_smbcloud.errors import (
     AuthenticationError,
@@ -25,6 +25,7 @@ from tplink_smbcloud.ports import Port
 
 TARGET = ["--project-id", "P1", "--device-id", "D1"]
 REPOWER = ["repower", *TARGET, "--port", "3"]
+RECOVER = ["recover-poe", *TARGET, "--port", "3"]
 PORT = Port(3, True, "up", "on", 6.4, 30.0, "1000M")
 
 
@@ -58,6 +59,143 @@ def test_preview_is_offline(capsys: pytest.CaptureFixture[str], factory: MagicMo
     factory.assert_not_called()
 
 
+@pytest.mark.parametrize("minimum", [0.0, 1.25])
+def test_repower_with_threshold(
+    minimum: float, capsys: pytest.CaptureFixture[str], factory: MagicMock, cloud: MagicMock
+) -> None:
+    argv = [*REPOWER, "--port", "7", "--min-power-w", str(minimum)]
+    assert success(capsys, argv) == {
+        "project_id": "P1",
+        "device_id": "D1",
+        "ports": [3, 7],
+        "min_power_w": minimum,
+        "execute": False,
+    }
+    factory.assert_not_called()
+    switch = cloud.switch.return_value
+    switch.repower.return_value = RepowerResult("P1", "D1", (3, 7), accepted=True)
+    result = success(capsys, [*argv, "--execute"])
+    assert result["execute"] is True and result["accepted"] is True
+    switch.repower.assert_called_once_with([3, 7], min_power_w=minimum)
+    switch.recover_poe.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("options", "minimum"), [([], 1.0), (["--min-power-w", "0"], 0.0), (["--min-power-w=2.5"], 2.5)]
+)
+def test_recovery_preview(
+    options: list[str], minimum: float, capsys: pytest.CaptureFixture[str], factory: MagicMock
+) -> None:
+    assert success(capsys, [*RECOVER, *options]) == {
+        "project_id": "P1",
+        "device_id": "D1",
+        "port_id": 3,
+        "min_power_w": minimum,
+        "execute": False,
+    }
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize("command", ["repower", "recover-poe"])
+def test_highest_valid_port_is_preserved(
+    command: str, capsys: pytest.CaptureFixture[str], factory: MagicMock
+) -> None:
+    data = success(capsys, [command, *TARGET, "--port", "65535"])
+    if command == "repower":
+        assert data["ports"] == [65535]
+    else:
+        assert data["port_id"] == 65535
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("action", "state", "watts", "verified", "reason"),
+    [
+        ("repower", "on", 4.2, False, None),
+        ("enable", "off", 0.0, True, None),
+        ("skipped", "on", None, False, "missing_power"),
+    ],
+)
+@pytest.mark.parametrize(("options", "minimum"), [([], 1.0), (["--min-power-w", "0"], 0.0)])
+def test_recovery_result(
+    action: Literal["repower", "enable", "skipped"],
+    state: str,
+    watts: float | None,
+    verified: bool,
+    reason: str | None,
+    options: list[str],
+    minimum: float,
+    capsys: pytest.CaptureFixture[str],
+    cloud: MagicMock,
+) -> None:
+    switch = cloud.switch.return_value
+    switch.recover_poe.return_value = PoeRecoveryResult(
+        "P1", "D1", 3, state, watts, action, action != "skipped", verified, reason
+    )
+    assert success(capsys, [*RECOVER, *options, "--execute"]) == {
+        "project_id": "P1",
+        "device_id": "D1",
+        "port_id": 3,
+        "poe_state": state,
+        "power_w": watts,
+        "action": action,
+        "accepted": action != "skipped",
+        "verified": verified,
+        "reason": reason,
+        "execute": True,
+    }
+    cloud.switch.assert_called_once_with("P1", "D1")
+    switch.recover_poe.assert_called_once_with(3, min_power_w=minimum)
+    switch.repower.assert_not_called()
+    switch.set_poe.assert_not_called()
+
+
+@pytest.mark.parametrize("command", [REPOWER, RECOVER])
+@pytest.mark.parametrize(
+    "minimum",
+    [
+        "-0.5",
+        "nan",
+        "inf",
+        "-inf",
+        "1e999",
+        "1e-500",
+        "-1e-500",
+        "1.0000000000000001",
+        "secret-input",
+        "",
+    ],
+)
+@pytest.mark.parametrize("execute", [False, True])
+def test_bad_power_threshold_is_rejected_locally(
+    command: list[str],
+    minimum: str,
+    execute: bool,
+    capsys: pytest.CaptureFixture[str],
+    factory: MagicMock,
+) -> None:
+    argv = [*command, f"--min-power-w={minimum}"]
+    assert cli.main([*argv, "--execute"] if execute else argv) == 2
+    output = capsys.readouterr()
+    assert output.out == "" and "secret-input" not in output.err
+    assert json.loads(output.err)["ok"] is False
+    factory.assert_not_called()
+
+
+def test_uncertain_recovery_has_no_fallback(
+    capsys: pytest.CaptureFixture[str], cloud: MagicMock
+) -> None:
+    switch = cloud.switch.return_value
+    switch.recover_poe.side_effect = WriteOutcomeUnknown("Check the port")
+    assert cli.main([*RECOVER, "--execute"]) == 5
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert json.loads(output.err)["error"]["type"] == "WriteOutcomeUnknown"
+    switch.recover_poe.assert_called_once_with(3, min_power_w=1.0)
+    switch.repower.assert_not_called()
+    switch.set_poe.assert_not_called()
+
+
 def test_demo_is_offline(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], factory: MagicMock
 ) -> None:
@@ -73,7 +211,9 @@ def test_demo_is_offline(
     factory.assert_not_called()
 
 
-@pytest.mark.parametrize("argv", [["--help"], ["--version"], ["repower", "--help"]])
+@pytest.mark.parametrize(
+    "argv", [["--help"], ["--version"], ["repower", "--help"], ["recover-poe", "--help"]]
+)
 def test_help_and_version(
     argv: list[str], capsys: pytest.CaptureFixture[str], factory: MagicMock
 ) -> None:
@@ -93,6 +233,18 @@ def test_help_and_version(
         ["status", "--device-id", ""],
         ["devices", "--project-id", " bad"],
         ["repower", *TARGET, "--execute"],
+        ["recover-poe", *TARGET, "--execute"],
+        ["recover-poe", *TARGET, "--port", "0", "--execute"],
+        ["recover-poe", *TARGET, "--port", "65536", "--execute"],
+        [*REPOWER, "--port", "65536", "--execute"],
+        ["ports", *TARGET, "--port", "65536"],
+        [*RECOVER, "--exec"],
+        [*RECOVER, "--execute", "--execute"],
+        [*RECOVER, "--execute", "--port", "3"],
+        [*RECOVER, "--execute", "--port", "4"],
+        [*RECOVER, "--execute", "--min-power", "0"],
+        [*RECOVER, "--execute", "--min-power-w", "0", "--min-power-w", "2"],
+        [*REPOWER, "--execute", "--min-power-w", "0", "--min-power-w", "2"],
         [*REPOWER, "--exec"],
         [*REPOWER, "--execute=secret-input"],
         [*REPOWER, "--execute", "--device-id", "D2"],

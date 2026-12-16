@@ -11,14 +11,13 @@ from urllib.parse import quote, unquote
 
 import httpx
 
-from . import alarms, discovery, inventory, poe, switch_config, telemetry
-from ._apply import apply_change
+from . import _apply, alarms, discovery, inventory, poe, switch_config, telemetry
 from ._session import WebSession
-from ._validation import parse_json, require_id
-from .changes import ChangePlan, ChangeResult, plan_change
+from ._validation import parse_json, require_id, validate_min_power_w
+from .changes import ChangePlan, ChangeResult, PoeRecoveryResult, plan_change
 from .discovery import Device, Enterprise, Project
 from .errors import DeviceError, ProtocolError, WriteOutcomeUnknown
-from .ports import Port, format_ports, normalize_ports, parse_port_table
+from .ports import Port, normalize_ports, parse_port_table
 
 _PASSTHROUGH = "/tums/devConfig/v1/passthrough"
 _TIMED = _PASSTHROUGH + "WithTimeout"
@@ -58,13 +57,13 @@ def _strings(obj: Any, transform: Callable[[str], str]) -> Any:
 
 
 def _check_port_echo(reply: dict[str, Any], ports: tuple[int, ...]) -> None:
-    """Only check the selection when the switch echoes it in a write receipt."""
+    """Check any selection echoed in a targeted read or write receipt."""
     if "portId" in reply and (len(ports) != 1 or str(reply["portId"]) != str(ports[0])):
-        raise ProtocolError("Write receipt for a different port")
+        raise ProtocolError("Switch response for a different port")
     if "portIdList" in reply:
         echoed = reply["portIdList"]
         if not isinstance(echoed, list) or sorted(map(str, echoed)) != sorted(map(str, ports)):
-            raise ProtocolError("Write receipt for a different port selection")
+            raise ProtocolError("Switch response for a different port selection")
 
 
 def _decode_device(device: Any) -> dict[str, Any]:
@@ -124,12 +123,14 @@ class Switch:
         require_id(self.project_id, "project_id")
         require_id(self.device_id, "device_id")
 
-    def _read(self, param: dict[str, Any], *, timed: bool = True) -> dict[str, Any]:
+    def _read(
+        self, param: dict[str, Any], *, timed: bool = True, expected_ports: tuple[int, ...] = ()
+    ) -> dict[str, Any]:
         if param.get("method") != "get":
             raise ValueError("Expected a read-only switch request")
         body = self._body(param, timed=timed)
         result = self._session.read(_TIMED if timed else _PASSTHROUGH, body)
-        return _device_result(result, self.project_id, self.device_id)
+        return _device_result(result, self.project_id, self.device_id, expected_ports)
 
     def _set_port(self, port_id: int, fields: dict[str, str]) -> None:
         """Only the supported fields on one physical port may be sent."""
@@ -168,6 +169,26 @@ class Switch:
                 "Missing switch acknowledgement. Check the device before any further action"
             ) from None
 
+    def _port_page(
+        self, start: int, end: int, *, expected_ports: tuple[int, ...] = ()
+    ) -> tuple[int, list[Port]]:
+        data = self._read(
+            {"method": "get", "port": {"table": "pl", "para": {"start": start, "end": end}}},
+            expected_ports=expected_ports,
+        )
+        return parse_port_table(data)
+
+    def _single_port(self, port_id: int) -> tuple[int, Port]:
+        """Read a zero-based window and identify the port by its physical ID."""
+        normalize_ports([port_id])
+        total, page = self._port_page(port_id - 1, port_id, expected_ports=(port_id,))
+        if port_id > total:
+            raise DeviceError(f"Port {port_id} is outside the reported switch port range")
+        for port in page:
+            if port.port_id == port_id:
+                return total, port
+        raise ProtocolError("Missing requested port in the switch response")
+
     def get_ports(
         self,
         *,
@@ -182,13 +203,7 @@ class Switch:
         while total is None or len(ports) < total:
             start = len(ports)
             end = start + 10 if total is None else min(start + 10, total)
-            data = self._read(
-                {
-                    "method": "get",
-                    "port": {"table": "pl", "para": {"start": start, "end": end}},
-                }
-            )
-            count, page = parse_port_table(data)
+            count, page = self._port_page(start, end)
             if total is not None and total != count:
                 raise ProtocolError("Port count changed during pagination")
             total = count
@@ -232,9 +247,11 @@ class Switch:
         return telemetry.enrich_ports(ordered, overview=panel, traffic=rates, comments=metadata)
 
     def get_poe_status(self, port_id: int, *, detailed: bool = False) -> Port:
-        """Return one port's current measurements and PoE configuration."""
+        """Read a single port. Detailed mode joins the full telemetry tables."""
+        if not detailed:
+            return self._single_port(port_id)[1]
         normalize_ports([port_id])
-        for port in self.get_ports(detailed=detailed):
+        for port in self.get_ports(detailed=True):
             if port.port_id == port_id:
                 return port
         raise DeviceError(f"Port {port_id} is missing from this switch")
@@ -301,7 +318,7 @@ class Switch:
 
     def apply(self, plan: ChangePlan) -> ChangeResult:
         """Perform one previously planned change, including fresh checks and readback."""
-        return apply_change(self, plan)
+        return _apply.apply_change(self, plan)
 
     def set_poe(self, port_id: int, enabled: bool) -> ChangeResult:
         """Change a port's persistent PoE setting. Disabling it interrupts power."""
@@ -364,24 +381,19 @@ class Switch:
         """Rename the device in its current project and group."""
         return self.apply(plan_change(self.project_id, self.device_id, "rename-device", name=name))
 
-    def repower(self, ports: int | Iterable[int]) -> RepowerResult:
-        """Interrupt PoE on the selected ports. No automatic retry after dispatch."""
+    def repower(self, ports: int | Iterable[int], *, min_power_w: float = 0.0) -> RepowerResult:
+        """Interrupt PoE only if every port has a valid reading at or above the minimum."""
         plan = plan_repower(self.project_id, self.device_id, ports)
+        minimum = validate_min_power_w(min_power_w)
         with self._session.serialized():
-            return self._repower(plan)
-
-    def _repower(self, plan: RepowerPlan) -> RepowerResult:
-        current = {p.port_id: p for p in self.get_ports()}
-        for port_id in plan.ports:
-            if port_id not in current:
-                raise DeviceError(f"Port {port_id} is missing from this switch")
-            if current[port_id].poe_state != "on":
-                raise DeviceError(f"PoE is not confirmed on for port {port_id}")
-        self._write_ports(
-            plan.ports,
-            {"method": "do", "port": {"port_poe_reload": {"id": format_ports(plan.ports)}}},
-        )
+            _apply.repower(self, plan.ports, minimum)
         return RepowerResult(self.project_id, self.device_id, plan.ports, accepted=True)
+
+    def recover_poe(self, port_id: int, *, min_power_w: float = 1.0) -> PoeRecoveryResult:
+        """Enable disabled PoE or cycle a measured load, with at most one write."""
+        minimum = validate_min_power_w(min_power_w)
+        with self._session.serialized():
+            return _apply.recover_poe(self, port_id, minimum)
 
 
 class SMBCloud:

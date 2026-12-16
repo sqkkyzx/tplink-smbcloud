@@ -46,4 +46,5 @@ jobs:
           installed/bin/tplink-smbcloud demo
           installed/bin/tplink-smbcloud set-poe --project-id demo --device-id demo --port 3 --state off
           installed/bin/tplink-smbcloud set-rate-limit --project-id demo --device-id demo --port 3 --ingress-mbps 12.125
-          installed/bin/python -m tplink_smbcloud repower --project-id demo --device-id demo --port 3
+          installed/bin/python -m tplink_smbcloud repower --project-id demo --device-id demo --port 3 --min-power-w 1
+          installed/bin/tplink-smbcloud recover-poe --project-id demo --device-id demo --port 3

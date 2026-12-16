@@ -115,7 +115,36 @@ with SMBCloud.from_env() as cloud:
 - 汇总只计算端口已测得的输出功率。若 `complete=False`，先检查缺读数或状态未知的端口。`power_limit_w` 沿用旧字段名，表示功率告警阈值，推荐改读 `power_alert_w`。
 - 还可查询项目概览、根区域、设备能力、固件更新提示、LAG、DHCP Snooping、环路检测和管理 IPv4 接口。项目级 PoE 看板的四个接口依据网页实现和模拟数据开发，暂未用真实看板响应验证。
 
-## 0.4.0 配置变更
+## 0.4.1 单口 PoE 恢复
+
+需要根据功耗自动决定动作时，直接用 `recover_poe()`。它在同一次调用中读取目标端口、判断并预检，最多写一次。**仅在允许开启 PoE 和中断下游供电两种操作时使用。**
+
+```sh
+tplink-smbcloud recover-poe --project-id "$PROJECT_ID" --device-id "$DEVICE_ID" --port 12 --min-power-w 1
+```
+
+上面是离线预览。CLI 加 `--execute` 才会访问商云。下面的 Python 示例会直接执行。
+
+```python
+import os
+from tplink_smbcloud import SMBCloud
+
+with SMBCloud.from_env() as cloud:
+    switch = cloud.switch(os.environ["PROJECT_ID"], os.environ["DEVICE_ID"])
+    result = switch.recover_poe(12, min_power_w=1.0)
+    print(result.action, result.reason, result.power_w, result.accepted, result.verified)
+```
+
+| 写前读数 | `action` | 正常请求数 |
+| --- | --- | --- |
+| PoE 开启，功耗达到阈值（默认 1 W） | `repower`，重新上电 | 3 |
+| PoE 关闭，功耗有效（含 0 W） | `enable`，仅开启并回读配置 | 4 |
+| PoE 开启，功耗低于阈值 | `skipped`，原因 `below_threshold` | 1 |
+| PoE 状态已知，功耗缺失 | `skipped`，原因 `missing_power` | 1 |
+
+次数不含登录、读重试或下游恢复检查。单独查 `get_poe_status(12)` 用 1 次请求，无需在恢复前重复查询。每次需要写入时，另读面板核对上联口和聚合状态，已计入表中。PoE 状态未知或不支持时会报错。请按 `action` 判断是否执行，`verified=True` 只确认开启配置回读成功。下游是否可用还需单独检测。
+
+## 配置变更
 
 以下命令都是**离线预览**，无需账号。确认项目、设备、物理端口和变更授权后，才可在选定的命令末尾加 `--execute`。每条命令只操作一个目标。
 
@@ -141,7 +170,7 @@ print(plan.to_dict())
 
 执行时先读当前配置。相同则返回 `changed=False`，无需下发。有变化时最多写一次，再读回核对。结果含 `before`、`after` 和 `verified`。**结果未知时不要自动重试**。端口硬件配置会拦截已识别的上联口、聚合成员及聚合状态不明的端口。
 
-新写操作已用模拟 HTTP 测试，部分请求字段已用历史数据比对，尚未在真实设备上验证变更。不同型号对单字段写入的支持可能不同。详见 [配置接口与验证范围](https://github.com/sqkkyzx/tplink-smbcloud/blob/main/docs/api.md#配置变更)。
+配置写入已用模拟 HTTP 测试。历史记录覆盖了整张端口表单保存，尚未在实机验证 `set_poe()` 及 `recover_poe()` 的单字段开启请求。不同型号对单字段写入的支持可能不同。详见 [配置接口与验证范围](https://github.com/sqkkyzx/tplink-smbcloud/blob/main/docs/api.md#配置变更)。
 
 ## 重新上电会中断下游设备供电
 
@@ -151,7 +180,7 @@ print(plan.to_dict())
 tplink-smbcloud repower --project-id "$PROJECT_ID" --device-id "$DEVICE_ID" --port 12 --execute
 ```
 
-**Python 的 `switch.repower(12)` 直接执行。** 多口可传 `[12, 13]`。SDK 会先读取完整端口表。只要有一个目标不存在或 PoE 状态不是 `on`，整批停止。预检通过后一次下发全部目标。
+**Python 的 `switch.repower(12)` 直接执行。** 多口可传 `[12, 13]`。单口只查目标范围，多口保留完整分页。每个目标都必须存在、PoE 为 `on`、功耗有效且通过面板检查，任一不满足则整批停止。可用 `switch.repower(12, min_power_w=1.0)` 或 CLI `--min-power-w 1` 限制最低功耗。默认阈值为 0 W，实测零值满足条件。自 0.4.1 起，功耗缺失会阻止 `repower()` 和需要写入的 `set_poe()`。
 
 - `accepted=true` 只表示商云和交换机均确认接收。随后应重新查端口功耗、链路和下游设备可用性。
 - 写请求没有自动重试。遇到 `WriteOutcomeUnknown` 或退出码 5 时，设备可能已执行。先读回状态并报告不确定性，避免再次断电。

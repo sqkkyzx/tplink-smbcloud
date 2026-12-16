@@ -52,7 +52,7 @@
 | CLI 子命令 | Python 方法 | 结果 |
 | --- | --- | --- |
 | `ports [--detailed]` | `switch.get_ports(detailed=False)` | `list[Port]`，按物理端口 ID 排序 |
-| `ports --port N [--detailed]` | `switch.get_poe_status(N, detailed=False)` | `Port`，查询整表后按 ID 选取 |
+| `ports --port N [--detailed]` | `switch.get_poe_status(N, detailed=False)` | `Port`，默认只读目标范围，详细模式合并全表后按 ID 选取 |
 | `port-history --port N [--mode day]` | `switch.get_port_history(N, mode="day")` | `PortHistory`，含 `points` 和 `end_ts` |
 | `poe-summary` | `switch.get_poe_summary()` | `PoeSummary`，当前端口输出功率汇总 |
 | `vlan-mode` | `switch.get_vlan_mode()` | `VLANMode.mode` 为 `802.1q_vlan`、`port_vlan` 或 `mtu_vlan` |
@@ -63,6 +63,8 @@
 | `dhcp-snooping` | `switch.get_dhcp_snooping()` | `DHCPSnooping`，全局开关及端口和聚合组的信任列表 |
 | `loop-detection` | `switch.get_loop_detection()` | `LoopDetection.enabled`，全局环路检测开关 |
 | `interfaces` | `switch.get_interfaces()` | `list[NetworkInterface]`，当前仅包含单个管理 IPv4 接口及其 VLAN |
+
+**单口读取**使用 `port.pl` 的范围 `start=N-1, end=N`。端口号输入范围为 1 到 65535，设备报告的总数必须覆盖目标。响应可含空占位或返回多行，SDK 通过 `pl_N` 和行内物理 ID 匹配目标。缺失目标、重复键或回显冲突都会让操作停止。对编号不连续的机型，请先用 `get_ports()` 确认映射，切勿根据数组位置选择写入目标。
 
 **基础端口表**包含 `port_id`、管理开关 `enabled`、链路 `link`（`up`、`down`、`blocked`）、协商速率 `speed`、`pvid`、`lag_id`（0 表示未聚合）、双工、介质、环路标记和进出限速（Mb/s，0 表示不限速）。端口号从 1 开始，以 `port_id` 为准。`poe_state` 可取 `on`、`off`、`unknown`、`unsupported`。功耗 `power_w` 单位为瓦，缺读数时为 `null`。`power_limit_w` 与 `power_alert_w` 均为告警阈值，`power_alert_max_w` 是阈值可配置上限。请勿用这些字段推算整机供电预算。
 
@@ -126,7 +128,7 @@ print(plan.to_dict())
 **预检、写入和回读**
 
 1. 读取最新配置。若目标值一致，跳过写入，返回 `changed=False`、`verified=True`。同一客户端将预检、写入和读回串行执行，无法阻止其他会话并发改动。
-2. 修改硬件配置时先读取完整的 `port.pl`，需要写入时再读取 `port.pv`。上联、聚合成员、聚合状态未知、聚合阻塞、端口管理状态冲突时停止。PoE 配置以 `pl` 为准，面板仅用于确认支持情况。空载端口可配置为开启而当前功耗为零。
+2. 修改硬件配置时先读取 `port.pl` 的目标端口，需要写入时再读取完整的 `port.pv`，核对总数和目标 ID。上联、聚合成员、聚合状态未知、聚合阻塞、端口管理状态冲突时停止。PoE 配置以 `pl` 为准，面板仅用于确认支持情况。空载端口可配置为开启而当前功耗为零。实际变更 PoE 开关要求写前功耗有效，读数缺失时抛出 `DeviceError`。
 3. 通过 `passthroughWithTimeout` 的 `method=set`、`port.table=pl` 和单口过滤条件，只提交变化的 `enable`、`poe_state` 或限速字段。拒绝或超时均不会改发整张表单。读回核对目标字段以及端口启停、PoE、PVID、聚合、协商、环路检测开关、功率阈值、限速等可解码配置，排除功耗和链路速率等瞬时值。
 4. 改备注先验证端口存在，然后用 `getPortInfoList` 读取单口，提交 `/tums/devConfig/v1/batchSetPortInfo` 并保留原连接设备类型。自定义类型使用 ID，内置类型使用名称。改名从 `getNmsDeviceDetails` 核对权限和堆叠角色，向 `/tums/deviceManager/v1/setDeviceInfo` 提交名称并保留位置和分组。两种操作均重新查询相应元数据，核对保留字段。
 5. 成功的 `ChangeResult` 包含 `action`、`project_id`、`device_id`、`port_id`（改名为 `None`）、`before`、`after`、`changed` 和 `verified`。前后值只列请求字段。配置确认成功后仍需另查下游设备可用性。未收到可信回执、读回失败或配置不符时抛出 `WriteOutcomeUnknown`，CLI 退出码为 5。即使是商云缓存延迟，也请先另行读回，禁止自动重发或回滚。
@@ -135,7 +137,22 @@ print(plan.to_dict())
 
 `repower --project-id P --device-id D --port N` 和 `plan_repower(P, D, N)` 均只做本地预览，不验证设备是否存在。多口可重复传 `--port`，SDK 接受整数或整数迭代对象，自动去重、排序。
 
-**加上完整的 `--execute` 或直接调用 `switch.repower(N)` 会中断供电**。先确认目标和授权。SDK 仅用基础端口表预检，所有目标必须存在且 PoE 状态为 `on`。一次提交全部端口，不自动重发。`RepowerResult.accepted=True` 表示收到成功回执，恢复情况需要另行检查。
+**加上完整的 `--execute` 或直接调用 `switch.repower(N)` 会中断供电**。先确认目标和授权。单口读取目标范围，多口分页读取完整端口表。所有目标必须存在、PoE 为 `on`、读数有效且不低于 `min_power_w`（CLI `--min-power-w`，默认 0 W）。缺测或低于阈值时抛出 `DeviceError`。写前按物理 ID 校验面板，沿用 PoE 配置的上联和聚合保护。整批通过才一次提交，不自动重发。`RepowerResult.accepted=True` 表示收到成功回执，恢复情况需要另行检查。
+
+### 按状态恢复单口 PoE
+
+`recover-poe --project-id P --device-id D --port N [--min-power-w W]` 默认离线预览。仅当已授权两种动作时使用 `--execute` 或直接调用 `switch.recover_poe(N, min_power_w=1.0)`。阈值须为非负且有限的数字，两种接口均接受 0。只允许断电重启时用 `repower`，只允许开启时用 `set-poe --state on`。
+
+返回 `PoeRecoveryResult`，含目标标识 `project_id`、`device_id`、`port_id`，写前读数 `poe_state` 和 `power_w`，以及以下字段。CLI 还返回 `execute=true`。跳过也以退出码 0 结束，自动化应检查 `action`。
+
+| 判断 | `action` | `accepted` | `verified` | `reason` | 透传顺序 |
+| --- | --- | --- | --- | --- | --- |
+| 开启且达到阈值 | `repower` | true | false | null | `pl → pv → do` |
+| 关闭且读数有效，包括 0 W | `enable` | true | true | null | `pl → pv → set → pl` |
+| 开启且低于阈值 | `skipped` | false | false | `below_threshold` | `pl` |
+| 已知开启或关闭，功耗缺失 | `skipped` | false | false | `missing_power` | `pl` |
+
+状态不支持或未知会抛出 `DeviceError`。独立调用总会重新取数，不复用上次查询的读数。同一次恢复只查一次写前功耗。面板提供上联标记，不能由基础表推断。上述顺序不含登录、读取重试、状态查询或事后检查。`enable` 只验证配置读回，不再发重新上电命令。`repower` 仅有回执。两种结果都需要调用方独立确认下游恢复。写入结果未知时不重发、不切换动作。
 
 ## JSON 契约
 
@@ -178,6 +195,8 @@ SDK 远程异常均继承 `SMBCloudError`，均有 `.code` 属性。处理 `Writ
 清单中的 `deviceIndex` 和交换机透传的 `devId` 使用同一设备 ID。查询走 `port.pl` 表，重上电走 `port.port_poe_reload`。仅透传请求递归编码字符串值。商云外层和设备内层均须返回整数 0 才认定成功。缺少回执、错误码类型不符和重复 JSON 键均视作异常。
 
 部分配置查询用不带超时参数的 `/tums/devConfig/v1/passthrough`。端口备注取自 `getPortInfoList`，实时速率和面板状态分别来自 `port.ps` 和 `port.pv`，端口速率历史来自 `getDeviceInterfaceSpeedSequence`。遇到冲突的错误码、透传目标不一致时，预检会停止，写入后的异常回执会触发 `WriteOutcomeUnknown`。
+
+0.4.1 用历史多口响应截取单口数据做离线回放，核对面板、重新上电请求体和回执。单口范围请求、功耗分支和异常路径通过模拟 HTTP 验证。历史记录中没有单字段 PoE 写入的实机回执，`set_poe()` 和 `recover_poe()` 的开启分支仍需在相应型号、固件上验证。
 
 0.4.0 依据商云网页实现和历史端口保存记录开发。端口启停有网页单字段请求依据。PoE 和限速复用同一表的字段，历史记录只覆盖完整表单提交。离线比对了生成的端口字段和备注请求，设备名称修改根据网页实现构造。所有新增变更通过模拟 HTTP 验证，未在生产设备实测，具体固件是否接受部分字段仍需核实。
 

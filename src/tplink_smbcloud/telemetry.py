@@ -53,13 +53,17 @@ def _indexed(ports: list[Port]) -> dict[int, Port]:
     return indexed
 
 
-def _rows(device: dict[str, Any], table: str, ports: dict[int, Port]) -> dict[int, str]:
+def _rows(
+    device: dict[str, Any], table: str, ports: dict[int, Port], expected_total: int | None = None
+) -> dict[int, str]:
     port = device.get("port") if isinstance(device, dict) else None
     if not isinstance(port, dict) or not isinstance(port.get("count"), dict):
         raise ProtocolError(f"Expected a {table} port table with counts")
     total = _number(port["count"].get(table), "port count")
     rows = port.get(table)
-    if total != len(ports) or not isinstance(rows, list):
+    # A targeted pl window gives us the switch's total and only the requested IDs.
+    expected = len(ports) if expected_total is None else expected_total
+    if total != expected or not isinstance(rows, list):
         raise ProtocolError(f"Inconsistent {table} port table")
     result: dict[int, str] = {}
     for row in rows:
@@ -69,20 +73,22 @@ def _rows(device: dict[str, Any], table: str, ports: dict[int, Port]) -> dict[in
             if not isinstance(key, str) or not isinstance(value, str):
                 raise ProtocolError(f"Malformed {table} port data")
             port_id = _number(key.removeprefix(f"{table}_"), "port ID")
-            if key != f"{table}_{port_id}" or port_id not in ports or port_id in result:
+            if key != f"{table}_{port_id}" or port_id == 0 or port_id in result:
                 raise ProtocolError(f"Unexpected or repeated {table} port ID")
             if not value:
                 raise ProtocolError(f"Empty slot in full {table} port table")
             result[port_id] = value
-    if len(result) != total:
+    if len(result) != total or ports.keys() - result.keys():
         raise ProtocolError(f"Incomplete {table} port table")
     return result
 
 
-def panel_words(ports: dict[int, Port], device: dict[str, Any]) -> dict[int, int]:
+def panel_words(
+    ports: dict[int, Port], device: dict[str, Any], *, expected_total: int | None = None
+) -> dict[int, int]:
     """Decode the complete pv table for both telemetry and port write preflight."""
     words = {}
-    for port_id, row in _rows(device, "pv", ports).items():
+    for port_id, row in _rows(device, "pv", ports, expected_total).items():
         fields = row.split(";")
         if len(fields) < 2:
             raise ProtocolError("Truncated port overview")

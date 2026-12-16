@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from ._metadata import validate_comment, validate_name
 from ._validation import require_id
@@ -150,3 +150,18 @@ class ChangeResult:
     after: dict[str, _Value]
     changed: bool
     verified: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class PoeRecoveryResult:
+    """Preflight readings and outcome. Verification covers the setting only."""
+
+    project_id: str
+    device_id: str
+    port_id: int
+    poe_state: str
+    power_w: float | None
+    action: Literal["repower", "enable", "skipped"]
+    accepted: bool
+    verified: bool
+    reason: str | None = None

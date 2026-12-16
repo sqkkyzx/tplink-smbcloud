@@ -1,6 +1,7 @@
-"""Shared validation for public identifiers."""
+"""Shared validation for public inputs."""
 
 import json
+import math
 
 
 def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -24,3 +25,16 @@ def require_id(value: str, field: str) -> str:
     ):
         raise ValueError(f"{field} must be a non-empty string without whitespace")
     return value
+
+
+def validate_min_power_w(value: object) -> float:
+    """Accept a finite, non-negative threshold, including an explicit zero."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            watts = float(value)
+        except OverflowError:
+            pass
+        else:
+            if math.isfinite(watts) and watts >= 0:
+                return watts
+    raise ValueError("min_power_w must be a finite non-negative number")

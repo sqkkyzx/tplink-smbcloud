@@ -7,10 +7,11 @@ import json
 import sys
 from collections.abc import Sequence
 from dataclasses import asdict
+from decimal import Decimal, InvalidOperation
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any, NoReturn, Protocol
 
-from ._validation import require_id
+from ._validation import require_id, validate_min_power_w
 from .changes import plan_change
 from .client import SMBCloud, Switch, plan_repower
 from .discovery import Device
@@ -60,7 +61,13 @@ class _Parser(argparse.ArgumentParser):
         # Unknown arguments can include credentials. Never echo their values.
         if not (
             message.startswith("the following arguments are required")
-            or message.endswith((": expected one argument", ": Expected a positive port number"))
+            or message.endswith(
+                (
+                    ": expected one argument",
+                    ": Expected a port number from 1 to 65535",
+                    ": Invalid power threshold",
+                )
+            )
         ):
             message = "Invalid command or arguments. See --help for supported options."
         raise UsageError(message)
@@ -88,9 +95,20 @@ def _port(value: str) -> int:
         except ValueError:
             pass
         else:
-            if number > 0:
+            if 1 <= number <= 65535:
                 return number
-    raise argparse.ArgumentTypeError("Expected a positive port number")
+    raise argparse.ArgumentTypeError("Expected a port number from 1 to 65535")
+
+
+def _power_w(value: str) -> float:
+    try:
+        watts = validate_min_power_w(float(value))
+        # Reject decimal input that would silently lower or round the threshold.
+        if Decimal(value) != Decimal(str(watts)):
+            raise ValueError
+    except (ValueError, InvalidOperation):
+        raise argparse.ArgumentTypeError("Invalid power threshold") from None
+    return watts
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -106,6 +124,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {release}")
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
     _add_basics(commands)
+    _add_poe(commands)
     _add_project_reads(commands)
     _add_switch_reads(commands)
     _add_dashboard(commands)
@@ -120,15 +139,27 @@ def _add_basics(commands: _Commands) -> None:
     devices = commands.add_parser("devices", help="List devices in a project")
     status = commands.add_parser("status", help="Check one device's cloud status")
     ports = commands.add_parser("ports", help="Read switch ports or one port's PoE state")
-    repower = commands.add_parser("repower", help="Preview a PoE power cycle offline or execute it")
     for command in (projects, devices):
         command.add_argument("--enterprise-id", action=_Once, metavar="ID")
-    for command in (devices, ports, repower):
+    for command in (devices, ports):
         command.add_argument("--project-id", action=_Once, metavar="ID", required=True)
-    for command in (status, ports, repower):
+    for command in (status, ports):
         command.add_argument("--device-id", action=_Once, metavar="ID", required=True)
     ports.add_argument("--port", action=_Once, type=_port, metavar="N")
     ports.add_argument("--detailed", action="store_true", help="Join panel, speeds and comments")
+
+
+def _add_poe(commands: _Commands) -> None:
+    repower = _project_command(
+        commands, "repower", "Preview a PoE power cycle offline or execute it", switch=True
+    )
+    recover = _project_command(
+        commands, "recover-poe", "Recover PoE on one port based on its current state", switch=True
+    )
+    recover.description = (
+        "Enable disabled PoE or cycle enabled PoE at or above the power threshold. "
+        "Skip the port when its power reading is missing."
+    )
     repower.add_argument(
         "--port",
         action="append",
@@ -137,12 +168,21 @@ def _add_basics(commands: _Commands) -> None:
         required=True,
         help="Repeat for each port",
     )
-    repower.add_argument(
-        "--execute",
-        action=_Once,
-        nargs=0,
-        help="Interrupt PoE power on the selected ports. Default: offline preview only.",
-    )
+    recover.add_argument("--port", action=_Once, type=_port, metavar="N", required=True)
+    for command, default in ((repower, "0.0 W"), (recover, "1.0 W")):
+        command.add_argument(
+            "--min-power-w",
+            action=_Once,
+            type=_power_w,
+            metavar="W",
+            help=f"Minimum measured power for a power cycle in watts (default: {default})",
+        )
+        command.add_argument(
+            "--execute",
+            action=_Once,
+            nargs=0,
+            help="Apply the operation. PoE power may be interrupted. Default: offline preview only.",
+        )
 
 
 def _project_command(
@@ -243,6 +283,32 @@ def _device(device: Device) -> dict[str, Any]:
 
 def _preview(project_id: str, device_id: str, ports: list[int]) -> dict[str, Any]:
     return {**asdict(plan_repower(project_id, device_id, ports)), "execute": False}
+
+
+def _repower(args: argparse.Namespace) -> dict[str, Any]:
+    options = {}
+    if args.min_power_w is not None:
+        options["min_power_w"] = args.min_power_w
+    if not args.execute:
+        return {**_preview(args.project_id, args.device_id, args.port), **options}
+    with SMBCloud.from_env() as cloud:
+        switch = cloud.switch(args.project_id, args.device_id)
+        return {**asdict(switch.repower(args.port, **options)), "execute": True}
+
+
+def _recover_poe(args: argparse.Namespace) -> dict[str, Any]:
+    minimum = 1.0 if args.min_power_w is None else args.min_power_w
+    if not args.execute:
+        return {
+            "project_id": args.project_id,
+            "device_id": args.device_id,
+            "port_id": args.port,
+            "min_power_w": minimum,
+            "execute": False,
+        }
+    with SMBCloud.from_env() as cloud:
+        switch = cloud.switch(args.project_id, args.device_id)
+        return {**asdict(switch.recover_poe(args.port, min_power_w=minimum)), "execute": True}
 
 
 def _change(args: argparse.Namespace) -> dict[str, Any]:
@@ -403,8 +469,10 @@ def _run(args: argparse.Namespace) -> object:
         value = getattr(args, field, None)
         if value is not None:
             require_id(value, field)
-    if args.command == "repower" and not args.execute:
-        return _preview(args.project_id, args.device_id, args.port)
+    if args.command == "repower":
+        return _repower(args)
+    if args.command == "recover-poe":
+        return _recover_poe(args)
     if args.command in _CHANGES:
         return _change(args)
 
@@ -425,8 +493,6 @@ def _run(args: argparse.Namespace) -> object:
         ):
             return _inventory(cloud, args)
         switch = cloud.switch(args.project_id, args.device_id)
-        if args.command == "repower" and args.execute:
-            return {**asdict(switch.repower(args.port)), "execute": True}
         return _switch_read(switch, args)
 
 

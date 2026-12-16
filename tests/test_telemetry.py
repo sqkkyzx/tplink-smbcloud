@@ -190,6 +190,8 @@ class MockTelemetry:
                 "pv": {"table": "pv"},
                 "ps": {"table": "ps", "para": {"start": 0, "end": 2}},
             }
+            if table == "pl" and body["param"]["port"]["para"]["end"] == 1:
+                params["pl"] = {"table": "pl", "para": {"start": 0, "end": 1}}
             assert body == {
                 "devId": "d",
                 "projectId": "p",
